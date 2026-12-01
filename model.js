@@ -9,12 +9,12 @@ export const SCHEMA_VERSION = 4;
 export const BACKUP_VERSIONS = [3, SCHEMA_VERSION];
 
 export const THEMES = {
-  noel: "Noël",
-  valentine: "Saint-Valentin",
-  birthday: "Anniversaire",
-  meeting_anniversary: "Anniversaire de rencontre",
-  wedding_anniversary: "Anniversaire de mariage",
-  neutral: "Neutre",
+  noel: { label: "Noël", emoji: "🎄" },
+  valentine: { label: "Saint-Valentin", emoji: "💘" },
+  birthday: { label: "Anniversaire", emoji: "🎂" },
+  meeting_anniversary: { label: "Anniversaire de rencontre", emoji: "✨" },
+  wedding_anniversary: { label: "Anniversaire de mariage", emoji: "💍" },
+  neutral: { label: "Neutre", emoji: "🗓️" },
 };
 
 export const fold = (value) => String(value ?? "").normalize("NFD")

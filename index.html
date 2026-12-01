@@ -18,7 +18,8 @@
   <header class="app-header">
     <div class="header-inner">
       <button class="brand" type="button" data-action="home">
-        <span class="brand-mark" aria-hidden="true"></span>
+        <span class="brand-mark" id="brand-mark" aria-hidden="true"></span>
+        <span class="brand-decoration" id="brand-decoration" aria-hidden="true" hidden></span>
         <span>Atelier Noël</span>
       </button>
       <nav class="main-nav" aria-label="Navigation principale" id="main-nav">
@@ -28,6 +29,9 @@
       <div class="header-actions">
         <button class="button button-outline desktop-share" type="button" data-action="share" id="header-share">
           <span class="icon icon-share" aria-hidden="true"></span>Partager
+        </button>
+        <button class="icon-button surface-button" type="button" data-action="themes" id="header-theme" aria-label="Choisir un thème" aria-haspopup="dialog" hidden>
+          <span class="icon icon-palette" aria-hidden="true"></span>
         </button>
         <button class="icon-button surface-button" type="button" data-action="menu" id="header-menu" aria-label="Options et occasions" aria-haspopup="dialog">
           <span class="icon icon-dots" aria-hidden="true"></span>

@@ -1,10 +1,10 @@
-const CACHE = "atelier-noel-v4-shell-1";
+const CACHE = "atelier-noel-v4-shell-2";
 const ASSETS = [
   "./index.html", "./style.css", "./app.js", "./model.js", "./preparation.js", "./views.js", "./sharing.js", "./manifest.json",
   "./vendor/brand.webp", "./vendor/icon-192.png", "./vendor/icon-512.png",
   "./vendor/instrument-serif.woff2", "./vendor/instrument-serif-latin-ext.woff2", "./vendor/space-grotesk-latin.woff2", "./vendor/space-grotesk-latin-ext.woff2",
   ...["archive", "calendar", "chart-bar", "check", "chevron-down", "columns-3", "dots", "external-link",
-    "filter", "gift", "link", "pencil", "plus", "search", "settings", "share", "truck", "users", "x"]
+    "filter", "gift", "link", "palette", "pencil", "plus", "search", "settings", "share", "truck", "users", "x"]
     .map(name => `./vendor/icons/${name}.svg`),
 ].map(path => new URL(path, self.registration.scope).href);
 

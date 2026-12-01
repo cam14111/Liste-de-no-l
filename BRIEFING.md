@@ -10,4 +10,4 @@
 - `manifest.json` et `service-worker.js` gèrent l’installation et la navigation hors ligne. À chaque livraison d’un changement des fichiers précachés, incrémentez la version du cache.
 - Les tests se lancent avec `npm test`.
 
-Pour ajouter un thème, déclarez son identifiant et son nom dans `THEMES` dans `model.js`, puis ajoutez la palette CSS à la suite des autres sélecteurs `[data-theme]`. Vérifiez la palette dans les vues et les fenêtres modales sur mobile et ordinateur.
+Pour ajouter un thème, déclarez son identifiant, son nom et son symbole dans `THEMES` dans `model.js`, puis ajoutez la palette et le motif à la suite des autres sélecteurs `[data-theme]`. Vérifiez la palette dans les vues et les fenêtres modales sur mobile et ordinateur.

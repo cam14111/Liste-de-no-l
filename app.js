@@ -156,6 +156,14 @@ function render() {
   const view = shared ? "list" : preferences.view;
   const page = document.documentElement;
   page.dataset.theme = occasion.theme;
+  const decorated = occasion.theme !== "neutral";
+  $("#brand-mark").hidden = decorated;
+  $("#brand-decoration").hidden = !decorated;
+  $("#brand-decoration").textContent = THEMES[occasion.theme].emoji;
+  $("#header-theme").hidden = readOnly;
+  for (const card of dialogContent.querySelectorAll('[data-action="select-theme"]')) {
+    card.setAttribute("aria-pressed", String(card.dataset.theme === occasion.theme));
+  }
   page.dataset.view = view;
   page.dataset.shared = String(Boolean(shared));
   document.querySelector('meta[name="theme-color"]').content = getComputedStyle(page).getPropertyValue("--canvas").trim();
@@ -562,6 +570,31 @@ function showMenu() {
   </div>`);
 }
 
+function showThemes() {
+  const occasion = localOccasion();
+  if (shared || occasion.archived) return;
+  const cards = Object.entries(THEMES).map(([id, { label, emoji }]) => `
+    <button class="theme-card" type="button" data-action="select-theme" data-theme="${id}" data-occasion="${html(occasion.id)}"
+      aria-pressed="${id === occasion.theme}" ${id === occasion.theme ? "autofocus" : ""}>
+      <span class="theme-card-decoration" aria-hidden="true">${emoji}</span>
+      <span class="theme-card-label">${label}</span>
+      <span class="theme-swatches" aria-hidden="true"><span></span><span></span><span></span></span>
+    </button>`).join("");
+  showDialog("Choisir un thème", `<div class="theme-grid">${cards}</div>`);
+}
+
+async function selectTheme(button) {
+  const { theme, occasion } = button.dataset;
+  if (shared || !Object.hasOwn(THEMES, theme)) return;
+  const active = localOccasion();
+  if (active.id === occasion && active.theme === theme) return;
+  if (!await commit(draft => {
+    const current = localOccasion(draft, occasion);
+    if (draft.activeId !== occasion || !current || current.archived) return false;
+    current.theme = theme;
+  })) throw new Error("Cette occasion a changé.");
+}
+
 function showOccasions() {
   const tile = occasion => `<li><button type="button" class="occasion-tile" data-action="select-occasion" data-id="${html(occasion.id)}" ${state.activeId === occasion.id ? 'aria-current="true"' : ""}>
     ${icon(occasion.archived ? "archive" : "calendar")}
@@ -583,7 +616,7 @@ function openOccasionForm(editing) {
   showDialog(editing ? "Paramètres de l’occasion" : "Nouvelle occasion", `<form id="occasion-form" data-id="${html(editing ? occasion.id : "")}" data-copy="${html(occasion.id)}">
     <label class="field">Nom de l’occasion<input name="title" required maxlength="80" placeholder="Ex. Noël ${year}" value="${html(source.title)}" autofocus></label>
     <div class="fields-grid"><label class="field">Date (facultative)<input type="date" name="date" value="${html(source.date)}"></label>
-    <label class="field">Thème<select name="theme">${optionsMarkup(Object.entries(THEMES), source.theme)}</select></label></div>
+    <label class="field">Thème<select name="theme">${optionsMarkup(Object.entries(THEMES).map(([id, { label }]) => [id, label]), source.theme)}</select></label></div>
     ${!editing && occasion.people.length ? '<label class="checkbox-field"><input type="checkbox" name="copyPeople">Reprendre les destinataires de l’occasion actuelle</label>' : ""}
     <p class="form-error" data-form-error role="alert"></p>
     <div class="dialog-actions"><button type="submit" class="button button-primary">${editing ? "Enregistrer" : "Créer l’occasion"}</button>
@@ -1003,6 +1036,8 @@ async function runClick(button) {
   switch (action) {
     case "home": return shared ? leaveShared() : changeView("list");
     case "menu": return showMenu();
+    case "themes": return showThemes();
+    case "select-theme": return selectTheme(button);
     case "occasions": return showOccasions();
     case "edit-occasion": return openOccasionForm(true);
     case "new-occasion": return openOccasionForm(false);
