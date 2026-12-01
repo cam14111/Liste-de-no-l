@@ -6,9 +6,15 @@ Atelier Noël est un carnet de cadeaux pour retrouver ses idées, suivre les ach
 
 - **Liste** pour noter une idée dès que le cadeau et son destinataire sont connus. Les raccourcis permettent de retrouver les cadeaux à acheter ou à emballer. Ouvrez la recherche et les filtres pour afficher les idées, les livraisons, les cadeaux prêts ou trier la liste.
 - **Par personne** pour consulter les cadeaux d’un proche et définir un plafond individuel. **Budget** affiche le prix prévu, le montant réellement payé et une estimation du total final. Les achats dont le prix payé manque restent signalés.
-- **Préparatifs** pour passer de l’achat à la réception puis à l’emballage. « Marquer acheté » avance le cadeau immédiatement. Ouvrez la fiche et choisissez « Enregistrer un achat » pour saisir le prix payé ou choisir le mode de livraison. Les transitions et la suppression proposent une annulation.
-- **Occasions** dans les options du carnet pour nommer ou archiver une liste, choisir son thème et reprendre ses destinataires lors de la création d’une nouvelle occasion. Les cadeaux des archives restent consultables.
+- **Préparatifs** pour passer de l’achat à la réception puis à l’emballage. Enregistrez l’achat en magasin ou choisissez une commande à domicile ou en point relais. Le suivi indique l’expédition, la livraison et, en relais, le retrait. Ouvrez la fiche pour corriger une étape ou modifier la date estimée. Les actions d’avancement et la suppression proposent une annulation.
+- **Occasions** dans les options du carnet pour nommer ou archiver une liste, choisir son thème et reprendre ses destinataires. Le thème s’applique au carnet entier, y compris aux menus et aux formulaires. Les cadeaux des archives restent consultables.
 - **Partage** pour choisir les cadeaux visibles, prévisualiser le contenu, puis copier un résumé ou un lien en lecture seule. Les prix et les notes sont masqués par défaut. Les liens de consultation transportent la sélection dans le fragment de l’URL. Les modifications ultérieures du carnet nécessitent un nouveau lien de consultation.
+
+## Calcul de l’avancement
+
+Le calcul divise les étapes terminées par les étapes utiles au parcours du cadeau. Un achat en magasin compte une étape d’acquisition, une commande à domicile en compte trois et un colis en point relais en compte quatre, dont le retrait. Le calcul ajoute l’emballage quand il est nécessaire. Un emballage déjà fait à l’achat compte comme terminé. Une dispense d’achat ou d’emballage retire les étapes correspondantes.
+
+La fiche, la liste, la vue par personne et les préparatifs affichent le même avancement. La barre globale affiche la moyenne des cadeaux et atteint 100 % lorsque tous sont prêts. Une idée reste à 0 % jusqu’à ce qu’elle soit retenue et préparée.
 
 ## Lancer l’application
 
@@ -46,11 +52,11 @@ Placez le serveur derrière un proxy HTTPS ou utilisez la terminaison TLS de vot
 
 ## Sauvegarde et migration
 
-L’application migre automatiquement les cadeaux de la v2 sur la même origine. Elle accepte également les sauvegardes JSON des anciennes versions et les fichiers CSV/TSV. Une sauvegarde de la v3 contient les occasions, les archives, les cadeaux, les destinataires, les lieux et les budgets. Les liens de réservation en cours se gèrent sur l’appareil qui les a créés.
+L’application migre automatiquement les données v2 et v3 sur la même origine et garde le stockage d’origine. Elle accepte aussi les anciens liens de consultation, les sauvegardes JSON des anciennes versions et les fichiers CSV/TSV. Une sauvegarde au format v4 contient les occasions, les archives, les cadeaux, les destinataires, les lieux et les budgets. Les liens de réservation en cours se gèrent sur l’appareil qui les a créés.
 
 Pour changer d’appareil ou d’adresse web, exportez une sauvegarde dans les options du carnet, puis importez-la depuis la nouvelle installation. L’import fusionne les cadeaux et conserve les entrées déjà présentes.
 
-Les fichiers CSV/TSV acceptent une ligne d’en-tête et les colonnes `destinataire, lieu, cadeau, prix, achat, livraison, emballage`. Le point-virgule, la virgule, la tabulation, les guillemets et les montants français sont pris en charge.
+Les fichiers CSV/TSV acceptent une ligne d’en-tête et les colonnes `destinataire, lieu, cadeau, prix, achat, acquisition, emballage, date estimée, mode de livraison`. Les deux dernières sont facultatives. La date estimée suit le format `AAAA-MM-JJ`. Le point-virgule, la virgule, la tabulation, les guillemets et les montants français sont pris en charge.
 
 ## Vérification
 

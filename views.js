@@ -1,4 +1,8 @@
-import { STAGES, fold, formatDate, formatMoney, giftsFor, personBudget, stageOf, today, totals } from "./model.js";
+import { fold, formatDate, formatMoney, giftsFor, personBudget, today, totals } from "./model.js";
+import {
+  STAGES, PURCHASE_LABELS, ACQUISITION_LABELS, WRAP_LABELS, ROUTE_LABELS, canReserve, canTrackDelivery,
+  currentStatus, giftProgress, nextStep, overallProgress, stageOf,
+} from "./preparation.js";
 
 export function html(value) {
   return String(value ?? "").replace(/[&<>"']/gu, char => ({
@@ -10,25 +14,34 @@ export const icon = (name) => `<span class="icon icon-${name}" aria-hidden="true
 const countLabel = (count, singular, plural = `${singular}s`) => `${count} ${count === 1 ? singular : plural}`;
 const moneyLabel = (cents) => cents === null ? "—" : formatMoney(cents);
 
-export function giftPrice(gift) {
+function giftPrice(gift) {
+  if (gift.purchaseStatus === "not_needed") return null;
   return gift.purchaseStatus === "bought" ? gift.actual ?? gift.planned : gift.planned;
 }
 
-export function giftStatus(gift) {
-  return gift.purchaseStatus === "idea" ? "Idée" : stageOf(gift)[1];
+function statusBadge(gift) {
+  return `<span class="status ${stageOf(gift)[0]}">${currentStatus(gift)}</span>`;
+}
+
+function progressMarkup(percent, label, kind) {
+  return `<span class="progress-meter ${kind}"><progress value="${percent}" max="100" aria-label="${label}">${percent} %</progress>
+    <span aria-hidden="true">${percent} %</span></span>`;
+}
+
+export function giftProgressMarkup(gift) {
+  return progressMarkup(giftProgress(gift), "Avancement du cadeau", "gift-progress");
 }
 
 export function progressLine(gifts) {
   const { ready } = totals(gifts);
   return `<p class="progress-label">${ready} ${ready === 1 ? "cadeau prêt" : "cadeaux prêts"} sur ${gifts.length}</p>
-    <progress class="occasion-progress" value="${ready}" max="${gifts.length || 1}" aria-label="Cadeaux prêts"></progress>`;
+    ${progressMarkup(overallProgress(gifts), "Avancement global", "occasion-progress")}`;
 }
 
 function stageButton(gift, compact = false) {
-  const [stage, , action] = stageOf(gift);
-  const label = gift.purchaseStatus === "idea" ? "Retenir l’idée" : action;
-  if (stage === "ready") return `<span class="status ready">${icon("check")}Prêt</span>`;
-  return `<button type="button" class="button button-outline gift-next ${compact ? "compact" : ""}" data-action="advance" data-id="${html(gift.id)}" aria-label="${html(`${label} · ${gift.giftName}`)}">${label}</button>`;
+  const step = nextStep(gift);
+  if (!step) return "";
+  return `<button type="button" class="button button-outline gift-next ${compact ? "compact" : ""}" data-action="advance" data-id="${html(gift.id)}" aria-label="${html(`${step.label} · ${gift.giftName}`)}">${step.label}</button>`;
 }
 
 function reservationButton(gift, reservations) {
@@ -37,22 +50,23 @@ function reservationButton(gift, reservations) {
     return `<button type="button" class="button button-outline gift-next" data-action="cancel-reservation" data-id="${html(gift.id)}" aria-label="${html(`Annuler ma réservation · ${gift.giftName}`)}">Annuler ma réservation</button>`;
   }
   if (current) return `<span class="status ready">${icon("check")}Réservé</span>`;
-  if (gift.purchaseStatus === "bought") return `<span class="status">Déjà acheté</span>`;
+  if (!canReserve(gift)) return "";
   return `<button type="button" class="button button-outline gift-next" data-action="reserve" data-id="${html(gift.id)}" aria-label="${html(`Réserver · ${gift.giftName}`)}">Réserver</button>`;
 }
 
 function deliveryLabel(gift) {
-  if (!gift.eta || stageOf(gift)[0] !== "delivery") return "";
-  const late = gift.eta < today();
-  return `<span class="gift-eta ${late ? "is-late" : ""}">${icon("truck")}${late ? "En retard · " : "Prévu le "}${formatDate(gift.eta)}</span>`;
+  if (!gift.eta || !canTrackDelivery(gift)) return "";
+  const date = today();
+  const late = gift.eta < date;
+  const formatted = formatDate(gift.eta, { withYear: gift.eta.slice(0, 4) !== date.slice(0, 4) });
+  return `<span class="gift-eta ${late ? "is-late" : ""}">${icon("truck")}<span>${late ? "En retard · " : "Prévu le "}<time datetime="${gift.eta}">${formatted}</time></span></span>`;
 }
 
 function giftRow(gift, options) {
-  const [stage] = stageOf(gift);
   const price = giftPrice(gift);
   const meta = [gift.recipient, gift.location].filter(Boolean).map(html).join(" <span aria-hidden=\"true\">·</span> ");
   const action = options.reservations ? reservationButton(gift, options.reservations)
-    : options.readOnly ? `<span class="status ${stage}">${giftStatus(gift)}</span>` : stageButton(gift, true);
+    : options.readOnly ? "" : stageButton(gift, true);
   return `<li class="gift-row">
     <button type="button" class="gift-open" data-action="open-gift" data-id="${html(gift.id)}">
       <span class="gift-mark">${icon("gift")}</span>
@@ -60,6 +74,8 @@ function giftRow(gift, options) {
         <strong>${html(gift.giftName)}</strong>
         <span class="gift-meta">${meta}</span>
         ${price === null ? "" : `<span class="gift-price">${formatMoney(price)}</span>`}
+        ${statusBadge(gift)}
+        ${giftProgressMarkup(gift)}
         ${deliveryLabel(gift)}
       </span>
     </button>
@@ -77,7 +93,7 @@ export function emptyState(message, description, button = "") {
 }
 
 const LIST_FILTERS = [
-  ["buy", "À acheter"], ["wrap", "À emballer"], ["all", "Tous"], ["delivery", "En livraison"], ["ready", "Prêts"], ["idea", "Idées"],
+  ["buy", "À acheter"], ["wrap", "À emballer"], ["all", "Tous"], ["delivery", "Livraison et retrait"], ["ready", "Prêts"], ["idea", "Idées"],
 ];
 const SORTS = [["default", "Ajouts récents"], ["name", "Destinataire"], ["shop", "Lieu"], ["price", "Prix décroissant"], ["delivery", "Livraison prévue"]];
 
@@ -133,7 +149,7 @@ export function renderPeople(occasion, selected, readOnly) {
   const rows = gifts.length ? `<div class="person-table">
     <div class="person-table-head" aria-hidden="true"><span>Cadeau</span><span>État</span><span>Prix</span></div>
     <ul class="plain-list">${gifts.map(gift => `<li><button type="button" class="person-row" data-action="open-gift" data-id="${html(gift.id)}">
-      <strong>${html(gift.giftName)}</strong><span class="status ${stageOf(gift)[0]}">${giftStatus(gift)}</span><span class="person-price">${moneyLabel(giftPrice(gift))}</span></button></li>`).join("")}</ul>
+      <span class="gift-copy"><strong>${html(gift.giftName)}</strong>${giftProgressMarkup(gift)}${deliveryLabel(gift)}</span>${statusBadge(gift)}<span class="person-price">${moneyLabel(giftPrice(gift))}</span></button></li>`).join("")}</ul>
     </div>` : `<p class="inline-empty">Aucune idée enregistrée pour ${html(selected)}.</p>`;
   return `<section class="people-view" aria-label="Cadeaux par personne">
     <aside class="people-sidebar"><div class="section-heading"><h2>Destinataires</h2>${readOnly ? "" :
@@ -155,8 +171,8 @@ export function renderBoard(occasion, readOnly) {
         <h2>${stage === "ready" ? "Prêts" : label}</h2><span>${gifts.length}</span></div>
         ${gifts.length ? `<ul class="plain-list">${gifts.map(gift => `<li class="board-card">
           <button type="button" class="board-open" data-action="open-gift" data-id="${html(gift.id)}">
-            <strong>${html(gift.giftName)}</strong><span class="gift-meta">${html(gift.recipient)}${giftPrice(gift) === null ? "" : ` · ${formatMoney(giftPrice(gift))}`}</span>${deliveryLabel(gift)}
-          </button>${readOnly || stage === "ready" ? "" : stageButton(gift)}</li>`).join("")}</ul>` :
+            <strong>${html(gift.giftName)}</strong><span class="gift-meta">${html(gift.recipient)}${giftPrice(gift) === null ? "" : ` · ${formatMoney(giftPrice(gift))}`}</span>${statusBadge(gift)}${giftProgressMarkup(gift)}${deliveryLabel(gift)}
+          </button>${readOnly ? "" : stageButton(gift)}</li>`).join("")}</ul>` :
           `<p class="board-empty">Aucun cadeau</p>`}
       </section>`;
     }).join("")}
@@ -190,17 +206,25 @@ export function renderBudget(occasion, readOnly) {
 }
 
 export function renderGiftDetails(gift, { readOnly, history = [] } = {}) {
-  return `<p class="detail-intro">${html(gift.recipient)}${gift.location ? ` · ${html(gift.location)}` : ""} <span class="status ${stageOf(gift)[0]}">${giftStatus(gift)}</span></p>
-    ${gift.planned === null && gift.actual === null ? "" : `<dl class="detail-grid">
-      ${gift.planned === null ? "" : `<div><dt>Prix prévu</dt><dd>${formatMoney(gift.planned)}</dd></div>`}
-      ${gift.actual === null ? "" : `<div><dt>Prix payé</dt><dd>${formatMoney(gift.actual)}</dd></div>`}</dl>`}
+  const prices = gift.purchaseStatus !== "not_needed" && (gift.planned !== null || gift.actual !== null);
+  const route = canTrackDelivery(gift) && ROUTE_LABELS[gift.acquisitionRoute];
+  return `<p class="detail-intro">${html(gift.recipient)}${gift.location ? ` · ${html(gift.location)}` : ""}</p>
+    ${giftProgressMarkup(gift)}
+    <dl class="detail-grid preparation-summary">
+      <div><dt>Achat</dt><dd>${gift.isIdea ? "Idée à garder" : PURCHASE_LABELS[gift.purchaseStatus]}</dd></div>
+      ${gift.acquisitionStatus ? `<div><dt>Acquisition</dt><dd>${ACQUISITION_LABELS[gift.acquisitionStatus]}${route ? ` · ${route}` : ""}</dd></div>` : ""}
+      ${gift.isIdea ? "" : `<div><dt>Emballage</dt><dd>${WRAP_LABELS[gift.wrapStatus]}</dd></div>`}
+    </dl>
     ${deliveryLabel(gift)}
+    ${prices ? `<dl class="detail-grid">
+      ${gift.planned === null ? "" : `<div><dt>Prix prévu</dt><dd>${formatMoney(gift.planned)}</dd></div>`}
+      ${gift.actual === null || gift.purchaseStatus !== "bought" ? "" : `<div><dt>Prix payé</dt><dd>${formatMoney(gift.actual)}</dd></div>`}</dl>` : ""}
     ${gift.notes ? `<p class="gift-notes">${html(gift.notes)}</p>` : ""}
     ${gift.link ? `<p><a class="button button-outline" href="${html(gift.link)}" target="_blank" rel="noopener noreferrer">${icon("external-link")}Voir le produit</a></p>` : ""}
     ${history.length ? `<p class="history-note">${icon("archive")}${html(history.join(" · "))}</p>` : ""}
     ${readOnly ? "" : `<div class="dialog-actions">
       <button type="button" class="button button-primary" data-action="edit-gift" data-id="${html(gift.id)}">${icon("pencil")}Modifier</button>
-      ${stageOf(gift)[0] === "buy" ? `<button type="button" class="button button-outline" data-action="record-purchase" data-id="${html(gift.id)}">Enregistrer un achat</button>` : ""}
+      ${stageButton(gift)}
       <button type="button" class="button button-outline" data-action="duplicate-gift" data-id="${html(gift.id)}">Dupliquer</button>
       <button type="button" class="button button-danger" data-action="delete-gift" data-id="${html(gift.id)}">Supprimer</button></div>`}`;
 }

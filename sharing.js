@@ -1,4 +1,5 @@
-import { normalizeGift, text } from "./model.js";
+import { normalizeGift, SCHEMA_VERSION, text } from "./model.js";
+import { canTrackDelivery } from "./preparation.js";
 
 export const MAX_SHARED_GIFTS = 150;
 const MAX_LINK_LENGTH = 30_000;
@@ -7,7 +8,7 @@ const MAX_SNAPSHOT_BYTES = 400_000;
 export function makeSnapshot(occasion, ids, { prices = false, notes = false } = {}) {
   const selected = new Set(ids);
   return {
-    v: 3,
+    v: SCHEMA_VERSION,
     title: occasion.title,
     gifts: occasion.gifts.filter(gift => selected.has(gift.id)).map(gift => ({
       id: gift.id,
@@ -15,18 +16,20 @@ export function makeSnapshot(occasion, ids, { prices = false, notes = false } = 
       recipient: gift.recipient,
       location: gift.location,
       purchaseStatus: gift.purchaseStatus,
-      deliveryStatus: gift.deliveryStatus,
+      isIdea: gift.isIdea,
+      acquisitionStatus: gift.acquisitionStatus,
+      acquisitionRoute: gift.acquisitionRoute,
       wrapStatus: gift.wrapStatus,
-      eta: gift.eta,
+      eta: canTrackDelivery(gift) ? gift.eta : "",
       link: gift.link,
-      ...(prices ? { planned: gift.planned, actual: gift.actual } : {}),
+      ...(prices && gift.purchaseStatus !== "not_needed" ? { planned: gift.planned, actual: gift.actual } : {}),
       ...(notes ? { notes: gift.notes } : {}),
     })),
   };
 }
 
 export function readSnapshot(raw, limit = 1000) {
-  if (!raw || ![1, 3].includes(raw.v) || !Array.isArray(raw.gifts) || !raw.gifts.length || raw.gifts.length > limit) {
+  if (!raw || ![1, 3, SCHEMA_VERSION].includes(raw.v) || !Array.isArray(raw.gifts) || !raw.gifts.length || raw.gifts.length > limit) {
     throw new Error("Cette liste partagée est invalide ou trop volumineuse.");
   }
   const ids = new Set();

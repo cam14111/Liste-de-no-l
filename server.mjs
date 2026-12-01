@@ -6,7 +6,8 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { MAX_SHARED_GIFTS, readSnapshot } from "./sharing.js";
-import { text } from "./model.js";
+import { SCHEMA_VERSION, text } from "./model.js";
+import { canReserve } from "./preparation.js";
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
 const TOKEN = /^[A-Za-z0-9_-]{43}$/u;
@@ -21,7 +22,7 @@ const hash = (value) => createHash("sha256").update(value).digest();
 const validToken = (value) => typeof value === "string" && TOKEN.test(value);
 
 const ASSETS = new Set([
-  "index.html", "style.css", "app.js", "model.js", "views.js", "sharing.js", "manifest.json", "service-worker.js",
+  "index.html", "style.css", "app.js", "model.js", "preparation.js", "views.js", "sharing.js", "manifest.json", "service-worker.js",
   "vendor/space-grotesk-latin.woff2", "vendor/space-grotesk-latin-ext.woff2", "vendor/instrument-serif.woff2", "vendor/instrument-serif-latin-ext.woff2",
   "vendor/icon-192.png", "vendor/icon-512.png", "vendor/brand.webp",
 ]);
@@ -128,7 +129,8 @@ function reservationStore(db) {
 
 function serializeRoom(store, room, role, key) {
   return {
-    ...JSON.parse(room.snapshot),
+    ...readSnapshot(JSON.parse(room.snapshot), MAX_SHARED_GIFTS),
+    v: SCHEMA_VERSION,
     expires: room.expires,
     reservations: store.getBookings.all(room.id).map(entry => ({
       giftId: entry.gift_id,
@@ -150,7 +152,7 @@ async function reservationRoutes(request, pathname, store) {
       throw new RequestError(400, error.message);
     }
     const { gifts, title } = snapshot;
-    const publishable = { v: 3, title, gifts: gifts.map(({ createdAt, updatedAt, ...gift }) => gift) };
+    const publishable = { v: SCHEMA_VERSION, title, gifts: gifts.map(({ createdAt, updatedAt, ...gift }) => gift) };
     const id = newToken();
     const owner = newToken();
     const guest = newToken();
@@ -173,7 +175,7 @@ async function reservationRoutes(request, pathname, store) {
     return [200, { closed: true }];
   }
   if (giftId && GIFT_ID.test(giftId) && ["POST", "DELETE"].includes(request.method)) {
-    const gift = JSON.parse(room.snapshot).gifts.find(item => item.id === giftId);
+    const gift = readSnapshot(JSON.parse(room.snapshot), MAX_SHARED_GIFTS).gifts.find(item => item.id === giftId);
     if (!gift) throw new RequestError(404, "Cadeau introuvable.");
     if (role === "owner" && request.method === "DELETE") {
       store.cancelAsOwner.run(id, giftId);
@@ -187,7 +189,7 @@ async function reservationRoutes(request, pathname, store) {
         }
         return [200, serializeRoom(store, room, role, key)];
       }
-      if (gift.purchaseStatus === "bought") throw new RequestError(409, "Ce cadeau est déjà acheté.");
+      if (!canReserve(gift)) throw new RequestError(409, "Ce cadeau ne peut pas être réservé.");
       const body = await bodyJson(request);
       const key = guestKey(request, body);
       const name = text(body.name, 60);

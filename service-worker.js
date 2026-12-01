@@ -1,6 +1,6 @@
-const CACHE = "atelier-noel-v3-shell-2";
+const CACHE = "atelier-noel-v4-shell-1";
 const ASSETS = [
-  "./index.html", "./style.css", "./app.js", "./model.js", "./views.js", "./sharing.js", "./manifest.json",
+  "./index.html", "./style.css", "./app.js", "./model.js", "./preparation.js", "./views.js", "./sharing.js", "./manifest.json",
   "./vendor/brand.webp", "./vendor/icon-192.png", "./vendor/icon-512.png",
   "./vendor/instrument-serif.woff2", "./vendor/instrument-serif-latin-ext.woff2", "./vendor/space-grotesk-latin.woff2", "./vendor/space-grotesk-latin-ext.woff2",
   ...["archive", "calendar", "chart-bar", "check", "chevron-down", "columns-3", "dots", "external-link",

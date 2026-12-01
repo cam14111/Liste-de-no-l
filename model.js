@@ -1,7 +1,12 @@
-export const STORAGE_KEY = "atelier-noel-v3";
+import { ACQUISITION_LABELS, PURCHASE_LABELS, ROUTE_LABELS, WRAP_LABELS, normalizePreparation, stageOf } from "./preparation.js";
+export { STAGES, stageOf, advanceGift } from "./preparation.js";
+
+export const STORAGE_KEY = "atelier-noel-v4";
+export const PREVIOUS_KEY = "atelier-noel-v3";
 export const LEGACY_KEY = "xmas-gifts-v1";
 export const LEGACY_META = "xmas-gifts-meta-v1";
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
+export const BACKUP_VERSIONS = [3, SCHEMA_VERSION];
 
 export const THEMES = {
   noel: "Noël",
@@ -11,13 +16,6 @@ export const THEMES = {
   wedding_anniversary: "Anniversaire de mariage",
   neutral: "Neutre",
 };
-
-export const STAGES = [
-  ["buy", "À acheter", "Marquer acheté"],
-  ["delivery", "En livraison", "Marquer reçu"],
-  ["wrap", "À emballer", "Marquer emballé"],
-  ["ready", "Prêt", ""],
-];
 
 export const fold = (value) => String(value ?? "").normalize("NFD")
   .replace(/\p{Diacritic}/gu, "").trim().toLowerCase();
@@ -33,7 +31,8 @@ export const uid = () => globalThis.crypto?.randomUUID?.() ?? `id-${Date.now()}-
 const euro = new Intl.NumberFormat("fr-FR", { style: "currency", currency: "EUR", maximumFractionDigits: 2, minimumFractionDigits: 2, trailingZeroDisplay: "stripIfInteger" });
 const calendar = new Intl.DateTimeFormat("fr-FR", { day: "numeric", month: "short", timeZone: "UTC" });
 export const formatMoney = (cents) => euro.format(cents / 100);
-export const formatDate = (value) => calendar.format(new Date(value));
+const datedCalendar = new Intl.DateTimeFormat("fr-FR", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
+export const formatDate = (value, { withYear = false } = {}) => (withYear ? datedCalendar : calendar).format(new Date(value));
 
 export function readMoney(value) {
   if (value === undefined || value === null || String(value).trim() === "") return null;
@@ -63,7 +62,6 @@ export function safeUrl(value) {
   }
 }
 
-const choose = (value, choices, fallback) => choices.includes(value) ? value : fallback;
 const ID = /^[A-Za-z0-9_-]{1,100}$/u;
 const normalizeId = (value) => ID.test(value ?? "") && typeof value === "string" ? value : uid();
 const normalizedTimestamp = (value) => typeof value === "string" && Number.isFinite(Date.parse(value))
@@ -87,7 +85,7 @@ export function normalizeGift(gift) {
   const giftName = text(gift.giftName);
   const recipient = text(gift.recipient, 80);
   if (!giftName || !recipient) return null;
-  const purchaseStatus = choose(gift.purchaseStatus, ["idea", "to_buy", "bought"], "to_buy");
+  const preparation = normalizePreparation(gift);
   const legacyPrice = readMoney(gift.price);
   return {
     id: normalizeId(gift.id),
@@ -95,10 +93,8 @@ export function normalizeGift(gift) {
     recipient,
     location: text(gift.location, 80),
     planned: field(gift.planned, legacyPrice),
-    actual: field(gift.actual, purchaseStatus === "bought" ? legacyPrice : null),
-    purchaseStatus,
-    deliveryStatus: choose(gift.deliveryStatus, ["none", "transit", "delivered", "na"], "none"),
-    wrapStatus: choose(gift.wrapStatus, ["not_wrapped", "wrapped"], "not_wrapped"),
+    actual: field(gift.actual, preparation.purchaseStatus === "bought" ? legacyPrice : null),
+    ...preparation,
     eta: isoDate(gift.eta),
     link: safeUrl(gift.link),
     notes: text(gift.notes, 2000),
@@ -156,7 +152,7 @@ export function newOccasion(values = {}) {
 }
 
 export function normalizeState(raw) {
-  if (!isObject(raw) || raw.schemaVersion !== SCHEMA_VERSION || !Array.isArray(raw.occasions)) return null;
+  if (!isObject(raw) || !BACKUP_VERSIONS.includes(raw.schemaVersion) || !Array.isArray(raw.occasions)) return null;
   const ids = new Set();
   const occasions = raw.occasions.map(normalizeOccasion).filter(Boolean).filter(occasion => {
     if (ids.has(occasion.id)) return false;
@@ -175,22 +171,6 @@ export function migrateLegacy(gifts, meta = {}, theme = "noel") {
   return { schemaVersion: SCHEMA_VERSION, activeId: occasion.id, occasions: [occasion] };
 }
 
-export function stageOf(gift) {
-  if (gift.purchaseStatus !== "bought") return STAGES[0];
-  if (!["delivered", "na"].includes(gift.deliveryStatus)) return STAGES[1];
-  return gift.wrapStatus === "wrapped" ? STAGES[3] : STAGES[2];
-}
-
-export function advanceGift(gift, method = "store") {
-  const [stage] = stageOf(gift);
-  if (stage === "ready") return gift;
-  if (stage === "buy") {
-    return { ...gift, purchaseStatus: "bought", deliveryStatus: method === "store" ? "na" : "transit" };
-  }
-  if (stage === "delivery") return { ...gift, deliveryStatus: "delivered" };
-  return { ...gift, wrapStatus: "wrapped" };
-}
-
 export function totals(gifts) {
   let planned = 0;
   let actual = 0;
@@ -198,6 +178,8 @@ export function totals(gifts) {
   let missing = 0;
   let ready = 0;
   for (const gift of gifts) {
+    if (stageOf(gift)[0] === "ready") ready += 1;
+    if (gift.purchaseStatus === "not_needed") continue;
     const bought = gift.purchaseStatus === "bought";
     planned += gift.planned ?? 0;
     if (bought) {
@@ -205,7 +187,6 @@ export function totals(gifts) {
       if (gift.actual === null) missing += 1;
     }
     projected += (bought ? gift.actual ?? gift.planned : gift.planned) ?? 0;
-    if (stageOf(gift)[0] === "ready") ready += 1;
   }
   return { planned, actual, projected, missing, ready };
 }
@@ -248,7 +229,7 @@ export function mergeGifts(occasion, incoming) {
 }
 
 export function mergeBackup(state, raw) {
-  if (raw?.schemaVersion === SCHEMA_VERSION && Array.isArray(raw.occasions)) {
+  if (BACKUP_VERSIONS.includes(raw?.schemaVersion) && Array.isArray(raw.occasions)) {
     const defaults = newOccasion();
     const [initial] = state.occasions;
     const placeholder = state.occasions.length === 1 && initial.title === defaults.title && initial.date === defaults.date
@@ -335,6 +316,19 @@ function delimitedRows(input, delimiter) {
   return rows;
 }
 
+const csvStatus = (labels, aliases = {}) => new Map([
+  ...Object.entries(labels).flatMap(([key, label]) => [[key, key], [fold(label), key]]),
+  ...Object.entries(aliases),
+]);
+const CSV_PURCHASE = csvStatus(PURCHASE_LABELS, { oui: "bought", yes: "bought", true: "bought", 1: "bought", idee: "idea" });
+const CSV_ACQUISITION = csvStatus(ACQUISITION_LABELS, {
+  transit: "in_transit", "en transit": "in_transit", "en livraison": "in_transit", livre: "home_delivered", delivered: "home_delivered",
+  recu: "home_delivered", na: "store", "n/a": "store", "aucun besoin": "store", "sans livraison": "store",
+  "livre en point relais": "relay_waiting",
+});
+const CSV_ROUTE = csvStatus(ROUTE_LABELS);
+const CSV_WRAP = csvStatus(WRAP_LABELS, { oui: "wrapped", yes: "wrapped", true: "wrapped", 1: "wrapped" });
+
 export function parseDelimited(input) {
   const cleaned = input.trim().replace(/^\uFEFF/u, "");
   const header = cleaned.split(/\r?\n/u, 1)[0].replace(/"(?:""|[^"])*"/gu, "");
@@ -342,14 +336,16 @@ export function parseDelimited(input) {
   const rows = delimitedRows(cleaned, delimiter);
   if (rows.length < 2) throw new Error("Le fichier ne contient aucune ligne de cadeau.");
   return rows.slice(1).filter(row => row.some(cell => cell.trim())).map(row => {
-    const [recipient, location, giftName, price, purchase, delivery, wrap] = row;
-    const purchaseStatus = ["bought", "achete", "oui", "yes", "true", "1"].includes(fold(purchase)) ? "bought" : "to_buy";
-    const deliveryMap = new Map([
-      ["transit", "transit"], ["en transit", "transit"], ["en livraison", "transit"],
-      ["livre", "delivered"], ["delivered", "delivered"], ["recu", "delivered"],
-      ["na", "na"], ["n/a", "na"], ["aucun besoin", "na"], ["sans livraison", "na"],
-    ]);
-    const wrapStatus = ["wrapped", "emballe", "oui", "yes", "true", "1"].includes(fold(wrap)) ? "wrapped" : "not_wrapped";
-    return { recipient, location, giftName, price, purchaseStatus, deliveryStatus: deliveryMap.get(fold(delivery)) ?? "none", wrapStatus };
+    const [recipient, location, giftName, price, purchase, delivery, wrap, eta, route] = row;
+    const purchaseStatus = CSV_PURCHASE.get(fold(purchase)) ?? "to_buy";
+    const acquisitionStatus = CSV_ACQUISITION.get(fold(delivery));
+    const acquisitionRoute = CSV_ROUTE.get(fold(route));
+    const wrapStatus = CSV_WRAP.get(fold(wrap)) ?? "not_wrapped";
+    return {
+      recipient, location, giftName, price, purchaseStatus, wrapStatus, eta, acquisitionRoute,
+      ...(acquisitionStatus ? { acquisitionStatus } : {}),
+      ...(purchaseStatus === "bought" && wrapStatus === "wrapped" && ["ordered", "in_transit", "relay_waiting"].includes(acquisitionStatus)
+        ? { wrapStatus: "pre_wrapped" } : {}),
+    };
   });
 }

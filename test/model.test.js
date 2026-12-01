@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  advanceGift, backupData, mergeBackup, migrateLegacy, newOccasion, parseDelimited,
+  backupData, mergeBackup, migrateLegacy, newOccasion, parseDelimited,
   readMoney, stageOf, totals,
 } from "../model.js";
 import { decodeSnapshot, encodeSnapshot, makeSnapshot } from "../sharing.js";
@@ -22,16 +22,13 @@ test("la migration conserve les cadeaux, les statuts et les préférences de l�
   assert.deepEqual(totals(occasion.gifts), { planned: 6390, actual: 2400, projected: 6390, missing: 0, ready: 1 });
 });
 
-test("avancer un cadeau respecte les étapes avec ou sans livraison", () => {
-  const base = { purchaseStatus: "to_buy", deliveryStatus: "none", wrapStatus: "not_wrapped", planned: 2000, actual: null };
-  const ordered = advanceGift(base, "delivery");
-  const collected = advanceGift(base, "store");
-  assert.equal(stageOf(ordered)[0], "delivery");
-  assert.equal(stageOf(collected)[0], "wrap");
-  assert.equal(stageOf(advanceGift(ordered))[0], "wrap");
-  assert.equal(stageOf(advanceGift(collected))[0], "ready");
-  assert.equal(totals([ordered]).missing, 1);
-  assert.equal(totals([{ ...ordered, actual: 2500 }]).projected, 2500);
+test("le budget sépare prix payé, estimation et cadeau sans achat", () => {
+  const occasion = newOccasion({ gifts: [
+    { giftName: "Un album", recipient: "Zoé", planned: 2000, purchaseStatus: "bought", acquisitionStatus: "ordered" },
+    { giftName: "Une carte", recipient: "Zoé", planned: 500, purchaseStatus: "not_needed", wrapStatus: "not_needed" },
+  ] });
+  assert.deepEqual(totals(occasion.gifts), { planned: 2000, actual: 0, projected: 2000, missing: 1, ready: 1 });
+  assert.equal(totals([{ ...occasion.gifts[0], actual: 2500 }]).projected, 2500);
 });
 
 test("l’import délimité accepte les anciens formats et les montants français", () => {

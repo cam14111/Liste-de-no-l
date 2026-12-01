@@ -1,5 +1,15 @@
 # Vérification du design
 
+## Suivi des cadeaux et harmonisation des thèmes
+
+Les six thèmes ont été vérifiés dans Chromium en 390 × 844 et 1440 × 1024. La palette, les typographies de titre, l’accent des contrôles, le fond des modales et l’indicateur de couleur du navigateur ont la même valeur dans les quatre vues. Les captures des préparatifs et de l’ajout figurent dans `/workspace/scratch/atelier-suivi-qa/`.
+
+Axe a relu chaque thème sur la liste, la vue par personne, le tableau, le budget, le menu et le formulaire. Les 72 contrôles WCAG 2.0/2.1 A/AA ont relevé zéro violation automatique. Les libellés de statut disposent de toute la largeur du formulaire à 390 px.
+
+Les parcours magasin, domicile et relais, l’emballage déjà fait, les cadeaux sans achat, la correction rétroactive et l’annulation ont été contrôlés dans Chromium. Les tests ont aussi vérifié l’affichage du retard et le rechargement hors ligne.
+
+## Première refonte v3
+
 ## Vues et preuves
 
 Chaque comparaison place la maquette à gauche et le rendu Chromium à droite. Les maquettes ont été ramenées à la définition de la capture. L’aperçu au format réduit a été vérifié avec la capture à taille réelle pour lire les textes et inspecter les contrôles.

@@ -1,14 +1,18 @@
 import {
-  STORAGE_KEY, LEGACY_KEY, LEGACY_META, THEMES, advanceGift, backupData, duplicateOf, fold, formatDate,
+  STORAGE_KEY, PREVIOUS_KEY, LEGACY_KEY, LEGACY_META, BACKUP_VERSIONS, THEMES, backupData, duplicateOf, fold, formatDate,
   formatMoney, isoDate, mergeBackup, mergeGifts, migrateLegacy, newOccasion, normalizeGift,
-  normalizeState, parseDelimited, readMoney, safeUrl, stageOf, text, today, uid, uniqueNames,
+  normalizeState, parseDelimited, readMoney, safeUrl, text, today, uid, uniqueNames,
 } from "./model.js";
+import {
+  PURCHASE_LABELS, ACQUISITION_LABELS, ROUTE_LABELS, advanceGift, canTrackDelivery,
+  currentStatus, nextStep, normalizePreparation, stageOf, wrapOptions,
+} from "./preparation.js";
 import {
   decodeSnapshot, encodeSnapshot, makeSnapshot, parseRoomLink, randomGuestKey,
   reservationApi, shareUrl, snapshotText, MAX_SHARED_GIFTS,
 } from "./sharing.js";
 import {
-  emptyState, giftRows, html, icon, progressLine, renderBoard, renderBudget, renderGiftDetails,
+  emptyState, giftRows, giftProgressMarkup, html, icon, progressLine, renderBoard, renderBudget, renderGiftDetails,
   renderList, renderPeople,
 } from "./views.js";
 
@@ -65,16 +69,19 @@ function preserveLocalData(key, raw) {
 }
 
 function loadState() {
-  const saved = readStorage(STORAGE_KEY);
+  const current = readStorage(STORAGE_KEY);
+  const key = current === null ? PREVIOUS_KEY : STORAGE_KEY;
+  const saved = current ?? readStorage(PREVIOUS_KEY);
   const parsed = fromJson(saved);
   const normalized = normalizeState(parsed);
   if (normalized) {
     const rawCount = parsed.occasions.reduce((count, item) => count + (Array.isArray(item?.gifts) ? item.gifts.length : 0), 0);
     const validCount = normalized.occasions.reduce((count, item) => count + item.gifts.length, 0);
-    if (parsed.occasions.length !== normalized.occasions.length || rawCount !== validCount) preserveLocalData(STORAGE_KEY, saved);
+    if (parsed.occasions.length !== normalized.occasions.length || rawCount !== validCount) preserveLocalData(key, saved);
+    if (key === PREVIOUS_KEY) storageDirty = !writeStorage(STORAGE_KEY, JSON.stringify(normalized));
     return normalized;
   }
-  if (saved) preserveLocalData(STORAGE_KEY, saved);
+  if (saved) preserveLocalData(key, saved);
   const legacyRaw = readStorage(LEGACY_KEY);
   const legacy = fromJson(legacyRaw);
   if (legacyRaw && !Array.isArray(legacy)) preserveLocalData(LEGACY_KEY, legacyRaw);
@@ -91,7 +98,7 @@ function activeOccasion() {
   if (!shared) return localOccasion();
   const gifts = shared.gifts ?? [];
   return {
-    id: "shared", title: shared.title || "Liste partagée", theme: "noel", gifts,
+    id: "shared", title: shared.title || "Liste partagée", theme: localOccasion().theme, gifts,
     people: uniqueNames(gifts.map(gift => gift.recipient)), locations: uniqueNames(gifts.map(gift => gift.location)), budgets: [],
   };
 }
@@ -127,8 +134,8 @@ function selectedGifts(occasion) {
   const needle = fold(query);
   const gifts = occasion.gifts.filter(gift => {
     const stage = stageOf(gift)[0];
-    const matchesStage = filter === "all" || filter === "idea" && gift.purchaseStatus === "idea"
-      || filter === stage && (filter !== "buy" || gift.purchaseStatus !== "idea");
+    const matchesStage = filter === "all" || filter === "idea" && gift.isIdea
+      || filter === stage && (filter !== "buy" || !gift.isIdea);
     return matchesStage && (!person || fold(gift.recipient) === fold(person)) && (!location || fold(gift.location) === fold(location))
       && (!needle || [gift.giftName, gift.recipient, gift.location, gift.notes].some(value => fold(value).includes(needle)));
   });
@@ -136,7 +143,10 @@ function selectedGifts(occasion) {
   if (sort === "name") return gifts.sort((a, b) => locale(a.recipient, b.recipient));
   if (sort === "shop") return gifts.sort((a, b) => locale(a.location, b.location));
   if (sort === "price") return gifts.sort((a, b) => (b.actual ?? b.planned ?? -1) - (a.actual ?? a.planned ?? -1));
-  if (sort === "delivery") return gifts.sort((a, b) => locale(a.eta || "9999-12-31", b.eta || "9999-12-31"));
+  if (sort === "delivery") {
+    const expected = gift => (canTrackDelivery(gift) && gift.eta) || "9999-12-31";
+    return gifts.sort((a, b) => locale(expected(a), expected(b)));
+  }
   return gifts.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 }
 
@@ -148,11 +158,10 @@ function render() {
   page.dataset.theme = occasion.theme;
   page.dataset.view = view;
   page.dataset.shared = String(Boolean(shared));
-  document.querySelector('meta[name="theme-color"]').content = view === "board" ? "#102420" : "#f8f4eb";
+  document.querySelector('meta[name="theme-color"]').content = getComputedStyle(page).getPropertyValue("--canvas").trim();
   document.title = `${occasion.title} — Atelier Noël`;
   $("#occasion-title").textContent = occasion.title;
-  $("#intro-progress").innerHTML = !shared && view !== "budget" && view !== "people" ? progressLine(occasion.gifts)
-    : !shared && view === "budget" ? '<p class="progress-label">Budget des cadeaux</p>' : "";
+  $("#intro-progress").innerHTML = shared && !shared.gifts ? "" : progressLine(occasion.gifts);
   $("#storage-warning").hidden = !storageProblem;
   $("#storage-warning").textContent = storageProblem;
   $("#main-nav").hidden = Boolean(shared);
@@ -279,28 +288,66 @@ function moneyFromForm(formData, name, label) {
   return cents;
 }
 
+const ROUTE_OPTIONS = Object.entries(ROUTE_LABELS);
+const PURCHASE_OPTIONS = [["idea", "Idée à garder"], ...Object.entries(PURCHASE_LABELS)];
+
+function toggleField(input, visible) {
+  input.closest("[data-conditional-field], label").hidden = !visible;
+  input.disabled = !visible;
+}
+
+function readPreparationFields(form) {
+  const values = form.elements;
+  return normalizePreparation({
+    isIdea: values.situation.value === "idea",
+    purchaseStatus: values.situation.value,
+    acquisitionStatus: values.acquisitionStatus.value,
+    acquisitionRoute: values.acquisitionRoute.value,
+    wrapStatus: values.wrapStatus.value,
+  });
+}
+
+function updateGiftForm(form) {
+  const values = form.elements;
+  const preparation = readPreparationFields(form);
+  const bought = preparation.purchaseStatus === "bought";
+  const tracking = canTrackDelivery(preparation);
+  toggleField(values.acquisitionStatus, bought);
+  toggleField(values.acquisitionRoute, tracking);
+  toggleField(values.eta, tracking);
+  toggleField(values.actual, bought);
+  toggleField(values.planned, preparation.purchaseStatus !== "not_needed");
+  toggleField(values.wrapStatus, !preparation.isIdea);
+  values.wrapStatus.innerHTML = optionsMarkup(wrapOptions(preparation), preparation.wrapStatus);
+  const progress = $("[data-form-progress]", form);
+  progress.hidden = preparation.isIdea;
+  progress.innerHTML = giftProgressMarkup(preparation);
+}
+
 function openGiftForm({ person = "", gift, duplicate = false } = {}) {
   const occasion = activeOccasion();
   if (shared || occasion.archived) return;
-  const source = gift ?? {};
-  const defaults = duplicate ? { ...source, actual: null, purchaseStatus: "idea", deliveryStatus: "none", wrapStatus: "not_wrapped", eta: "" } : source;
   const editing = Boolean(gift && !duplicate);
+  const defaults = editing ? gift : { ...gift, ...normalizePreparation({ isIdea: true }), eta: "", actual: null };
   showDialog(editing ? "Modifier le cadeau" : duplicate ? "Dupliquer le cadeau" : "Ajouter un cadeau", `
     <form id="gift-form" data-occasion="${html(occasion.id)}" data-id="${html(editing ? gift.id : "")}" data-updated="${html(editing ? gift.updatedAt : "")}">
       <label class="field">Cadeau ou idée<input name="giftName" required maxlength="120" value="${html(defaults.giftName)}" placeholder="Ex. Écharpe en laine" autofocus></label>
       <label class="field">Destinataire<input name="recipient" list="recipient-options" required maxlength="80" autocomplete="off" value="${html(defaults.recipient || person)}" placeholder="Choisir ou saisir un prénom"></label>
       <datalist id="recipient-options">${occasion.people.map(name => `<option>${html(name)}</option>`).join("")}</datalist>
-      ${editing || duplicate ? "" : `<label class="field">Étape<select name="purchaseStatus">${optionsMarkup([["idea", "Idée à garder"], ["to_buy", "À acheter"]], "idea")}</select></label>`}
+      <div class="fields-grid preparation-fields">
+        <label class="field">Situation d’achat<select name="situation">${optionsMarkup(PURCHASE_OPTIONS, defaults.isIdea ? "idea" : defaults.purchaseStatus)}</select></label>
+        <label class="field">Acquisition<select name="acquisitionStatus">${optionsMarkup(Object.entries(ACQUISITION_LABELS), defaults.acquisitionStatus || "store")}</select></label>
+        <label class="field">Mode de livraison<select name="acquisitionRoute">${optionsMarkup([["", "À préciser"], ...ROUTE_OPTIONS], defaults.acquisitionRoute)}</select></label>
+        <label class="field">Date estimée de livraison<input name="eta" type="date" value="${html(defaults.eta)}"></label>
+        <label class="field">Emballage<select name="wrapStatus">${optionsMarkup(wrapOptions(defaults), defaults.wrapStatus)}</select></label>
+      </div>
+      <div data-form-progress></div>
       <details class="form-details" ${editing || duplicate ? "open" : ""}><summary>Détails du cadeau</summary>
         <div class="fields-grid">
           <label class="field">Magasin ou lieu<input name="location" list="location-options" maxlength="80" value="${html(defaults.location)}" placeholder="Facultatif"></label>
           <datalist id="location-options">${occasion.locations.map(name => `<option>${html(name)}</option>`).join("")}</datalist>
           ${currencyInput("planned", "Prix prévu", defaults.planned)}
-          ${editing ? currencyInput("actual", "Prix payé", defaults.actual) : ""}
-          <label class="field">Date de livraison prévue<input name="eta" type="date" value="${html(defaults.eta)}"></label>
-          ${editing || duplicate ? `<label class="field">Achat<select name="purchaseStatus">${optionsMarkup([["idea", "Idée"], ["to_buy", "À acheter"], ["bought", "Acheté"]], defaults.purchaseStatus)}</select></label>
-          <label class="field">Livraison<select name="deliveryStatus">${optionsMarkup([["none", "En attente"], ["transit", "En transit"], ["delivered", "Reçu"], ["na", "Sans livraison"]], defaults.deliveryStatus)}</select></label>
-          <label class="field">Emballage<select name="wrapStatus">${optionsMarkup([["not_wrapped", "À emballer"], ["wrapped", "Emballé"]], defaults.wrapStatus)}</select></label>` : ""}
+          ${currencyInput("actual", "Prix payé", defaults.actual)}
         </div>
         <label class="field">Lien du produit<input name="link" type="url" maxlength="2048" placeholder="https://…" value="${html(defaults.link)}"></label>
         <label class="field">Notes<textarea name="notes" rows="3" maxlength="2000" placeholder="Couleur, taille, idée de dernière minute…">${html(defaults.notes)}</textarea></label>
@@ -309,7 +356,9 @@ function openGiftForm({ person = "", gift, duplicate = false } = {}) {
       <p class="form-error" data-form-error role="alert"></p>
       <div class="dialog-actions"><button type="submit" class="button button-primary">Enregistrer</button><button type="button" class="button button-quiet" data-action="close-dialog">Annuler</button></div>
     </form>`);
-  renderHistoryHint($("#gift-form"), occasion.id);
+  const form = $("#gift-form");
+  updateGiftForm(form);
+  renderHistoryHint(form, occasion.id);
 }
 
 function matchHistory(giftName, recipient, currentId) {
@@ -340,9 +389,12 @@ async function saveGift(form) {
     if (giftId && existing?.updatedAt !== form.dataset.updated) return false;
     const recipient = text(fields.get("recipient"), 80);
     const gift = normalizeGift({
-      ...Object.fromEntries(fields), id: existing?.id ?? uid(), createdAt: existing?.createdAt ?? now, updatedAt: now,
+      ...Object.fromEntries(fields), ...readPreparationFields(form),
+      id: existing?.id ?? uid(), createdAt: existing?.createdAt ?? now, updatedAt: now,
       recipient: occasion.people.find(person => fold(person) === fold(recipient)) ?? recipient,
-      planned, actual, link,
+      planned: fields.has("planned") ? planned : existing?.planned,
+      actual: fields.has("actual") ? actual : existing?.actual,
+      eta: fields.has("eta") ? fields.get("eta") : existing?.eta, link,
     });
     if (!gift) throw new Error("Indiquez le cadeau et son destinataire.");
     const duplicate = duplicateOf(occasion.gifts, gift);
@@ -361,13 +413,13 @@ async function saveGift(form) {
   if (!result) throw new Error("Cette occasion ou ce cadeau a changé dans un autre onglet.");
   const { gift, editing } = result;
   if (preferences.view === "list") {
-    const nextFilter = gift.purchaseStatus === "idea" ? "idea" : stageOf(gift)[0];
+    const nextFilter = gift.isIdea ? "idea" : stageOf(gift)[0];
     preferences.filters = { ...defaultFilters(), filter: nextFilter, more: !["buy", "wrap", "all"].includes(nextFilter) };
   }
   if (preferences.view === "people") preferences.selected = gift.recipient;
   closeDialog();
   render();
-  toast(editing ? "Cadeau mis à jour." : gift.purchaseStatus === "idea" ? "Idée enregistrée." : "Cadeau ajouté.");
+  toast(editing ? "Cadeau mis à jour." : gift.isIdea ? "Idée enregistrée." : "Cadeau ajouté.");
 }
 
 function showGift(gift) {
@@ -379,26 +431,40 @@ function showGift(gift) {
 }
 
 function markGift(gift) {
-  if (gift.purchaseStatus === "idea") return changeGift(gift, value => ({ ...value, purchaseStatus: "to_buy" }), "Idée placée dans les cadeaux à acheter.");
-  if (stageOf(gift)[0] !== "buy") {
-    const [, label] = stageOf(gift);
-    return changeGift(gift, advanceGift, label === "En livraison" ? "Cadeau marqué comme reçu." : "Cadeau marqué comme emballé.");
+  switch (nextStep(gift)?.kind) {
+    case "purchase": return openPurchase(gift);
+    case "arrival": return openArrival(gift);
+    case undefined: return;
+    default: {
+      const updated = advanceGift(gift);
+      return changeGift(gift, () => updated, `Statut mis à jour · ${currentStatus(updated)}.`);
+    }
   }
-  const method = gift.eta || gift.deliveryStatus === "transit" ? "delivery" : "store";
-  return changeGift(gift, item => advanceGift(item, method), "Cadeau marqué comme acheté.");
 }
 
 function openPurchase(gift) {
-  if (stageOf(gift)[0] !== "buy") return;
-  showDialog("Enregistrer un achat", `<form id="purchase-form" data-id="${html(gift.id)}" data-updated="${html(gift.updatedAt)}">
+  if (nextStep(gift)?.kind !== "purchase") return;
+  const methods = [["store", "Acheté en magasin"], ["home", "Commandé · Livraison à domicile"], ["relay", "Commandé · Livraison en point relais"]];
+  showDialog("Enregistrer l’achat", `<form id="purchase-form" data-id="${html(gift.id)}" data-updated="${html(gift.updatedAt)}">
     <p class="detail-intro">${html(gift.giftName)} · ${html(gift.recipient)}</p>
-    <label class="field">Comment le recevrez-vous ?<select name="method" autofocus>
-      <option value="store" ${!gift.eta && gift.deliveryStatus !== "transit" ? "selected" : ""}>Je l’ai déjà · Sans livraison</option>
-      <option value="delivery" ${gift.eta || gift.deliveryStatus === "transit" ? "selected" : ""}>Livraison à suivre</option></select></label>
-    ${currencyInput("actual", "Prix payé", null, gift.planned === null ? "Facultatif" : fieldMoney(gift.planned))}
+    <label class="field">Mode d’acquisition<select name="method" autofocus>${optionsMarkup(methods, gift.eta ? "home" : "store")}</select></label>
+    <label class="field">Date estimée de livraison<input name="eta" type="date" value="${html(gift.eta)}"></label>
+    <label class="field">Emballage<select name="wrapStatus">${optionsMarkup(wrapOptions({ purchaseStatus: "bought", acquisitionStatus: "ordered" }), gift.wrapStatus)}</select></label>
+    ${currencyInput("actual", "Prix payé", gift.actual, gift.planned === null ? "Facultatif" : fieldMoney(gift.planned))}
     ${gift.planned === null ? "" : `<p class="muted">Prix prévu · ${formatMoney(gift.planned)}</p>`}
     <p class="form-error" data-form-error role="alert"></p>
-    <div class="dialog-actions"><button class="button button-primary" type="submit">Marquer acheté</button><button class="button button-quiet" type="button" data-action="close-dialog">Annuler</button></div>
+    <div class="dialog-actions"><button class="button button-primary" type="submit">Enregistrer</button><button class="button button-quiet" type="button" data-action="close-dialog">Annuler</button></div>
+  </form>`);
+  const form = $("#purchase-form");
+  toggleField(form.elements.eta, form.elements.method.value !== "store");
+}
+
+function openArrival(gift) {
+  showDialog("Enregistrer la livraison", `<form id="arrival-form" data-id="${html(gift.id)}" data-updated="${html(gift.updatedAt)}">
+    <p class="detail-intro">${html(gift.giftName)} · ${html(gift.recipient)}</p>
+    <label class="field">Où le colis a-t-il été livré ?<select name="method" autofocus>${optionsMarkup(ROUTE_OPTIONS, "home")}</select></label>
+    <p class="form-error" data-form-error role="alert"></p>
+    <div class="dialog-actions"><button class="button button-primary" type="submit">Enregistrer</button><button class="button button-quiet" type="button" data-action="close-dialog">Annuler</button></div>
   </form>`);
 }
 
@@ -411,7 +477,7 @@ async function changeGift(previous, transform, message) {
     if (index < 0 || occasion.archived) return false;
     const gift = occasion.gifts[index];
     if (gift.updatedAt !== previous.updatedAt) return false;
-    occasion.gifts[index] = { ...transform(gift), updatedAt };
+    occasion.gifts[index] = normalizeGift({ ...transform(gift), updatedAt });
     return true;
   });
   if (!changed) throw new Error("Ce cadeau a changé. Vérifiez son nouvel état.");
@@ -619,7 +685,7 @@ async function importFile(file) {
   } catch (error) {
     throw new Error(error instanceof SyntaxError ? "Le fichier JSON est invalide." : error.message);
   }
-  if (localOccasion().archived && incoming?.schemaVersion !== 3) throw new Error("Sélectionnez une occasion active pour importer ces cadeaux.");
+  if (localOccasion().archived && !BACKUP_VERSIONS.includes(incoming?.schemaVersion)) throw new Error("Sélectionnez une occasion active pour importer ces cadeaux.");
   const result = await commit(draft => mergeBackup(draft, incoming));
   preferences.filters = { ...defaultFilters(), filter: "all" };
   render();
@@ -634,11 +700,11 @@ async function addDemo() {
     { giftName: "Écharpe en laine", recipient: "Pauline", location: "Maison 123", planned: 3990 },
     { giftName: "Livre de cuisine", recipient: "Camille", location: "Librairie", planned: 2500 },
     { giftName: "Bougie figuier", recipient: "Lucas", planned: 1800 },
-    { giftName: "Casque audio", recipient: "Lucas", planned: 8900, actual: 8500, purchaseStatus: "bought", deliveryStatus: "transit", eta: `${year}-12-08` },
-    { giftName: "Jeu de société", recipient: "Camille", planned: 3200, actual: 3200, purchaseStatus: "bought", deliveryStatus: "na" },
-    { giftName: "Thé de Noël", recipient: "Pauline", planned: 2400, actual: 2400, purchaseStatus: "bought", deliveryStatus: "na", wrapStatus: "wrapped" },
-    { giftName: "Week-end détente", recipient: "Parents", planned: 21000, actual: 21000, purchaseStatus: "bought", deliveryStatus: "delivered", wrapStatus: "wrapped" },
-    { giftName: "Album photo", recipient: "Parents", planned: 3500, actual: 3300, purchaseStatus: "bought", deliveryStatus: "na", wrapStatus: "wrapped" },
+    { giftName: "Casque audio", recipient: "Lucas", planned: 8900, actual: 8500, purchaseStatus: "bought", acquisitionStatus: "in_transit", acquisitionRoute: "home", eta: `${year}-12-08` },
+    { giftName: "Jeu de société", recipient: "Camille", planned: 3200, actual: 3200, purchaseStatus: "bought", acquisitionStatus: "store" },
+    { giftName: "Thé de Noël", recipient: "Pauline", planned: 2400, actual: 2400, purchaseStatus: "bought", acquisitionStatus: "store", wrapStatus: "wrapped" },
+    { giftName: "Week-end détente", recipient: "Parents", planned: 21000, actual: 21000, purchaseStatus: "bought", acquisitionStatus: "home_delivered", wrapStatus: "wrapped" },
+    { giftName: "Album photo", recipient: "Parents", planned: 3500, actual: 3300, purchaseStatus: "bought", acquisitionStatus: "store", wrapStatus: "wrapped" },
   ].map(item => ({ ...item, id: uid(), createdAt: timestamp, updatedAt: timestamp }));
   let demoBudget = false;
   const added = await commit(draft => {
@@ -955,7 +1021,6 @@ async function runClick(button) {
     case "delete-gift": if (gift && ownEditable) confirmDelete(gift); return;
     case "confirm-delete": if (gift && ownEditable) return deleteGift(gift); return;
     case "advance": if (gift && ownEditable) return markGift(gift); return;
-    case "record-purchase": if (gift && ownEditable) return openPurchase(gift); return;
     case "select-person":
       preferences.selected = person;
       render();
@@ -1077,6 +1142,10 @@ document.addEventListener("change", event => {
     void importFile(input.files[0]).catch(error => toast(error.message));
     input.value = "";
   }
+  if (input.form?.id === "gift-form" && ["situation", "acquisitionStatus", "acquisitionRoute", "wrapStatus"].includes(input.name)) {
+    updateGiftForm(input.form);
+  }
+  if (input.form?.id === "purchase-form" && input.name === "method") toggleField(input.form.elements.eta, input.value !== "store");
   if (!shareSelection) return;
   if (input.dataset.shareGift) {
     if (input.checked) shareSelection.ids.add(input.dataset.shareGift);
@@ -1096,10 +1165,19 @@ const forms = {
   "person-form": savePerson,
   "purchase-form": async form => {
     const gift = localOccasion().gifts.find(item => item.id === form.dataset.id);
-    if (!gift || gift.updatedAt !== form.dataset.updated || stageOf(gift)[0] !== "buy") throw new Error("Ce cadeau a changé.");
+    if (!gift || gift.updatedAt !== form.dataset.updated || nextStep(gift)?.kind !== "purchase") throw new Error("Ce cadeau a changé.");
     const fields = new FormData(form);
     const actual = moneyFromForm(fields, "actual", "Le prix payé");
-    await changeGift(gift, value => ({ ...advanceGift(value, fields.get("method")), actual }), "Cadeau marqué comme acheté.");
+    const updated = advanceGift(gift, fields.get("method"));
+    await changeGift(gift, () => ({
+      ...updated, actual, wrapStatus: fields.get("wrapStatus"), eta: fields.has("eta") ? fields.get("eta") : gift.eta,
+    }), `Achat enregistré · ${ACQUISITION_LABELS[updated.acquisitionStatus]}.`);
+  },
+  "arrival-form": async form => {
+    const gift = localOccasion().gifts.find(item => item.id === form.dataset.id);
+    if (!gift || gift.updatedAt !== form.dataset.updated || nextStep(gift)?.kind !== "arrival") throw new Error("Ce cadeau a changé.");
+    const updated = advanceGift(gift, new FormData(form).get("method"));
+    await changeGift(gift, () => updated, `Statut mis à jour · ${ACQUISITION_LABELS[updated.acquisitionStatus]}.`);
   },
   "reserve-form": async form => {
     const name = text(new FormData(form).get("name"), 60);
