@@ -1,364 +1,86 @@
 <!doctype html>
-<html lang="fr">
+<html lang="fr" data-theme="noel" data-view="list">
 <head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Gestion des achats de Noël</title>
-  <meta name="description" content="Suivi des cadeaux de Noël - achats, livraisons, emballages et budget.">
-  <meta name="theme-color" content="#0f3d3e">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#f8f4eb">
+  <meta name="description" content="Préparez vos cadeaux, suivez vos achats et gardez le fil de votre budget.">
+  <title>Atelier Noël — Carnet de cadeaux</title>
+  <link rel="icon" href="vendor/icon-192.png">
+  <link rel="apple-touch-icon" href="vendor/icon-192.png">
   <link rel="manifest" href="manifest.json">
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='12' fill='%230f3d3e'/%3E%3Cpath d='M20 20h24v24H20z' fill='%2373ffc6'/%3E%3Cpath d='M18 30h28v4H18zM30 18h4v28h-4z' fill='%2300c389'/%3E%3Ccircle cx='32' cy='12' r='6' fill='%23ff7a6a'/%3E%3C/svg%3E">
-  <link rel="preload" href="vendor/space-grotesk-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="vendor/instrument-serif.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="style.css">
+  <script type="module" src="app.js"></script>
 </head>
 <body>
-  <div class="page">
-    <header class="app-header">
-      <div class="brand">
-        <div class="logo">🎄</div>
-        <div class="brand-text">
-          <strong>Atelier Noël</strong>
-          <small>Suivi des cadeaux</small>
-        </div>
-      </div>
+  <a class="skip-link" href="#main">Aller au contenu</a>
+  <header class="app-header">
+    <div class="header-inner">
+      <button class="brand" type="button" data-action="home">
+        <span class="brand-mark" id="brand-mark" aria-hidden="true"></span>
+        <span class="brand-decoration" id="brand-decoration" aria-hidden="true" hidden></span>
+        <span>Atelier Noël</span>
+      </button>
+      <nav class="main-nav" aria-label="Navigation principale" id="main-nav">
+        <button type="button" data-view-target="list" aria-current="page"><span class="icon icon-gift" aria-hidden="true"></span>Cadeaux</button>
+        <button type="button" data-view-target="budget"><span class="icon icon-chart-bar" aria-hidden="true"></span>Budget</button>
+      </nav>
       <div class="header-actions">
-        <nav class="tabs" role="tablist">
-          <button class="tab active" data-target="listPanel" role="tab" aria-controls="listPanel" aria-selected="true" aria-label="Liste">
-            <span class="tab-icon" aria-hidden="true">📋</span>
-          </button>
-          <button class="tab" data-target="dashboardPanel" role="tab" aria-controls="dashboardPanel" aria-selected="false" aria-label="Tableau de bord">
-            <span class="tab-icon" aria-hidden="true">📊</span>
-          </button>
-        </nav>
-        <button id="themeBtn" class="tab" aria-label="Changer le thème" aria-haspopup="dialog">
-          <span class="tab-icon" aria-hidden="true">🎨</span>
+        <button class="button button-outline desktop-share" type="button" data-action="share" id="header-share">
+          <span class="icon icon-share" aria-hidden="true"></span>Partager
         </button>
-      </div>
-    </header>
-
-    <main>
-      <section id="listPanel" class="panel active" role="tabpanel">
-        <div class="panel-header">
-          <div>
-            <h2>Liste des cadeaux</h2>
-          </div>
-          <div class="panel-actions">
-            <button id="shareBtn" class="ghost-btn icon-btn" type="button" aria-label="Partager la liste" title="Partager">
-              <span class="btn-icon" aria-hidden="true">📤</span>
-            </button>
-            <button id="exportBtn" class="ghost-btn icon-btn" type="button" aria-label="Exporter une sauvegarde" title="Exporter (sauvegarde)">
-              <span class="btn-icon" aria-hidden="true">💾</span>
-            </button>
-            <button id="importBtn" class="ghost-btn icon-btn" type="button" aria-label="Importer une sauvegarde ou un CSV" title="Importer">
-              <span class="btn-icon" aria-hidden="true">📥</span>
-            </button>
-            <button id="goToFormBtn" class="primary-btn">+ Ajouter</button>
-          </div>
-          <input id="importFileInput" type="file" accept=".json,.csv,.tsv,.txt,application/json,text/csv" hidden>
-        </div>
-
-        <div id="sharedBanner" class="shared-banner" hidden>
-          <p><strong>🎁 Liste partagée</strong> — vous consultez la liste d'un proche (lecture seule).</p>
-          <div class="shared-banner-actions">
-            <button id="sharedImportBtn" class="primary-btn" type="button">Ajouter à ma liste</button>
-            <button id="sharedExitBtn" class="ghost-btn" type="button">Voir ma liste</button>
-          </div>
-        </div>
-
-        <div class="search-row">
-          <span class="search-icon" aria-hidden="true">🔍</span>
-          <input id="searchInput" type="search" placeholder="Rechercher un cadeau, un nom, un lieu…" aria-label="Rechercher dans la liste" autocomplete="off">
-        </div>
-
-        <button id="toggleFiltersBtn" class="ghost-btn filters-toggle" type="button" aria-expanded="false" aria-controls="filtersBlock">Filtres &amp; tri</button>
-
-        <div id="filtersBlock" class="filters">
-          <label>
-            Nom
-            <select id="filterRecipient">
-              <option value="">Tous</option>
-            </select>
-          </label>
-          <label>
-            Lieu
-            <select id="filterLocation">
-              <option value="">Tous</option>
-            </select>
-          </label>
-          <label>
-            Achat
-            <select id="filterPurchase">
-              <option value="">Tous</option>
-              <option value="to_buy">À acheter</option>
-              <option value="bought">Acheté</option>
-            </select>
-          </label>
-          <label>
-            Livraison
-            <select id="filterDelivery">
-              <option value="">Tous</option>
-              <option value="none">Non commandé</option>
-              <option value="transit">En transit</option>
-              <option value="delivered">Livré</option>
-              <option value="na">Aucun besoin</option>
-            </select>
-          </label>
-          <label>
-            Emballage
-            <select id="filterWrap">
-              <option value="">Tous</option>
-              <option value="not_wrapped">Pas emballé</option>
-              <option value="wrapped">Emballé</option>
-            </select>
-          </label>
-          <label>
-            Trier par
-            <select id="sortGifts">
-              <option value="">Par défaut</option>
-              <option value="progress_desc">À terminer d'abord</option>
-              <option value="name_asc">Nom</option>
-              <option value="location_asc">Lieu</option>
-            </select>
-          </label>
-          <button id="clearFiltersBtn" class="ghost-btn">Effacer les filtres</button>
-        </div>
-
-        <div class="card list-progress-card">
-          <div class="progress-text">
-            <div>
-              <p class="eyebrow">Avancement global</p>
-            </div>
-            <strong id="listOverallPercent">0%</strong>
-          </div>
-          <div class="progress-bar">
-            <div id="listProgressFill" class="progress-fill" style="width:0%;"></div>
-          </div>
-          <p class="muted" id="listProgressDetail">Basé sur tous les cadeaux.</p>
-        </div>
-
-        <div id="giftList" class="gift-list"></div>
-      </section>
-
-      <section id="formPanel" class="panel" role="tabpanel">
-        <div class="panel-header">
-          <div>
-            <p class="eyebrow">Création</p>
-            <h2>Ajouter ou modifier un cadeau</h2>
-          </div>
-          <button id="backToListBtn" class="ghost-btn" type="button">← Retour à la liste</button>
-        </div>
-        <form id="giftForm" class="form">
-          <input type="hidden" id="giftId">
-          <div class="field">
-            <label for="recipient">Nom *</label>
-            <select id="recipient" name="recipient" required>
-              <option value="">-- Sélectionner un nom --</option>
-            </select>
-          </div>
-          <div class="field">
-            <label for="location">Lieu *</label>
-            <select id="location" name="location" required>
-              <option value="">-- Sélectionner un lieu --</option>
-            </select>
-          </div>
-          <div class="field">
-            <label for="giftName">Cadeau *</label>
-            <input id="giftName" name="giftName" type="text" required placeholder="Ex: Livre de recettes">
-          </div>
-          <div class="field">
-            <label for="price">Prix (EUR)</label>
-            <input id="price" name="price" type="number" min="0" step="0.01" placeholder="0.00">
-          </div>
-          <div class="field">
-            <label for="purchaseStatus">Statut d'achat</label>
-            <select id="purchaseStatus" name="purchaseStatus">
-              <option value="to_buy">À acheter</option>
-              <option value="bought">Acheté</option>
-            </select>
-          </div>
-          <div class="field">
-            <label for="deliveryStatus">Statut de livraison</label>
-            <select id="deliveryStatus" name="deliveryStatus">
-              <option value="none">Non commandé</option>
-              <option value="transit">En transit</option>
-              <option value="delivered">Livré</option>
-              <option value="na">Aucun besoin</option>
-            </select>
-          </div>
-          <div class="field">
-            <label for="wrapStatus">Statut d'emballage</label>
-            <select id="wrapStatus" name="wrapStatus">
-              <option value="not_wrapped">Pas emballé</option>
-              <option value="wrapped">Emballé</option>
-            </select>
-          </div>
-          <div class="field">
-            <label for="link">Lien du produit (optionnel)</label>
-            <input id="link" name="link" type="url" placeholder="https://...">
-          </div>
-          <div class="field full">
-            <label for="notes">Notes (optionnel)</label>
-            <textarea id="notes" name="notes" rows="3" placeholder="Tailles, codes promo, idées..."></textarea>
-          </div>
-          <div class="form-actions">
-            <button type="submit" class="primary-btn" id="submitBtn">Enregistrer</button>
-            <button type="button" class="ghost-btn" id="resetFormBtn">Réinitialiser</button>
-          </div>
-        </form>
-
-        <div class="list-manager card">
-          <div class="list-manager-header">
-            <div>
-              <p class="eyebrow">Listes maîtres</p>
-              <h3>Gérer les noms et lieux</h3>
-            </div>
-            <p class="muted">Ajoute ou supprime des entrées prédéfinies pour alimenter le formulaire et les filtres.</p>
-          </div>
-          <div class="list-manager-grid">
-            <div class="list-block">
-              <div class="inline-add">
-                <input id="newRecipientInput" type="text" placeholder="Nouveau nom">
-                <button id="addRecipientBtn" class="ghost-btn" type="button">Ajouter</button>
-              </div>
-              <div id="recipientTagList" class="tag-list"></div>
-            </div>
-            <div class="list-block">
-              <div class="inline-add">
-                <input id="newLocationInput" type="text" placeholder="Nouveau lieu">
-                <button id="addLocationBtn" class="ghost-btn" type="button">Ajouter</button>
-              </div>
-              <div id="locationTagList" class="tag-list"></div>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <section id="dashboardPanel" class="panel" role="tabpanel">
-        <div class="panel-header">
-          <div>
-            <h2>Tableau de bord</h2>
-          </div>
-        </div>
-
-        <div class="stats-grid">
-          <div class="card stat">
-            <p class="label">Total prévu</p>
-            <p class="value" id="plannedTotal">0 €</p>
-          </div>
-          <div class="card stat">
-            <p class="label">Dépenses</p>
-            <p class="value" id="spentTotal">0 €</p>
-          </div>
-          <div class="card stat">
-            <p class="label">Différence</p>
-            <p class="value" id="differenceTotal">0 €</p>
-          </div>
-          <div class="card stat">
-            <p class="label">% achetés</p>
-            <p class="value" id="purchasePercent">0%</p>
-          </div>
-          <div class="card stat">
-            <p class="label">% livrés</p>
-            <p class="value" id="deliveryPercent">0%</p>
-          </div>
-          <div class="card stat">
-            <p class="label">% emballés</p>
-            <p class="value" id="wrapPercent">0%</p>
-          </div>
-        </div>
-
-        <div class="progress-block">
-          <div class="progress-text">
-            <p>Avancement global</p>
-            <span id="overallPercent">0%</span>
-          </div>
-          <div class="progress-bar">
-            <div id="progressFill" class="progress-fill" style="width:0%;"></div>
-          </div>
-        </div>
-
-        <div class="charts-grid">
-          <div class="card chart-card">
-            <div class="card-header">
-              <h3>État des achats</h3>
-            </div>
-            <canvas id="purchaseChart" height="200"></canvas>
-          </div>
-          <div class="card chart-card">
-            <div class="card-header">
-              <h3>Coûts par personne</h3>
-              <div class="chart-actions">
-                <select id="costSort" aria-label="Trier les coûts">
-                  <option value="name">Nom</option>
-                  <option value="amount">Montant</option>
-                </select>
-              </div>
-            </div>
-            <canvas id="costChart" height="200"></canvas>
-          </div>
-          <div class="card chart-card">
-            <div class="card-header">
-              <h3>Cadeaux par lieu</h3>
-              <div class="chart-actions">
-                <select id="locationSort" aria-label="Trier les cadeaux">
-                  <option value="name">Nom</option>
-                  <option value="count">Nombre</option>
-                </select>
-              </div>
-            </div>
-            <canvas id="giftLocationChart" height="220"></canvas>
-          </div>
-        </div>
-      </section>
-    </main>
-
-    <footer class="app-footer muted">
-      <p>Atelier Noël · v2.0 · Vos données restent sur cet appareil — pensez à exporter une sauvegarde 💾</p>
-    </footer>
-  </div>
-
-  <div id="snackbar" class="snackbar" role="status" aria-live="polite"></div>
-  <div id="confirmDialog" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="confirmTitle" aria-describedby="confirmMessage">
-    <div class="modal">
-      <div class="modal-header">
-        <h3 id="confirmTitle">Confirmer</h3>
-        <button id="confirmClose" class="modal-close" type="button" aria-label="Fermer la confirmation">×</button>
-      </div>
-      <p id="confirmMessage">Supprimer ce cadeau ?</p>
-      <div class="modal-actions">
-        <button id="confirmCancel" class="ghost-btn" type="button">Annuler</button>
-        <button id="confirmOk" class="primary-btn" type="button">Supprimer</button>
+        <button class="icon-button surface-button" type="button" data-action="themes" id="header-theme" aria-label="Choisir un thème" aria-haspopup="dialog" hidden>
+          <span class="icon icon-palette" aria-hidden="true"></span>
+        </button>
+        <button class="icon-button surface-button" type="button" data-action="menu" id="header-menu" aria-label="Options et occasions" aria-haspopup="dialog">
+          <span class="icon icon-dots" aria-hidden="true"></span>
+        </button>
+        <button class="button button-outline" id="leave-shared" hidden type="button" data-action="leave-shared">Mon carnet</button>
       </div>
     </div>
-  </div>
+  </header>
 
-  <div id="shareDialog" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="shareTitle">
-    <div class="modal">
-      <div class="modal-header">
-        <h3 id="shareTitle">Partager la liste</h3>
-        <button id="shareClose" class="modal-close" type="button" aria-label="Fermer">×</button>
+  <main id="main" class="main" tabindex="-1">
+    <div id="storage-warning" class="notice notice-warn" role="status" hidden></div>
+    <div id="mode-notice"></div>
+    <section class="page-intro" id="page-intro" aria-labelledby="occasion-title">
+      <div class="intro-copy">
+        <h1 id="occasion-title">Atelier Noël</h1>
+        <div id="intro-progress"></div>
       </div>
-      <div class="share-options">
-        <button id="shareLinkBtn" class="primary-btn" type="button">🔗 Envoyer un lien de consultation</button>
-        <p class="muted">Vos proches ouvrent votre liste en lecture seule dans leur navigateur, sans rien installer, et peuvent l'ajouter à leur propre application. Les données voyagent dans le lien, jamais sur un serveur.</p>
-        <button id="shareTextBtn" class="ghost-btn" type="button">📝 Envoyer un résumé texte</button>
-        <p class="muted">Un récapitulatif lisible (cadeaux par personne), idéal pour un message rapide.</p>
-      </div>
+      <button type="button" class="button button-primary desktop-add" data-action="add" id="desktop-add">
+        <span class="icon icon-plus" aria-hidden="true"></span>Ajouter un cadeau
+      </button>
+    </section>
+    <div id="view-switcher" class="view-switcher" role="group" aria-label="Vue des cadeaux">
+      <button type="button" data-view-target="list"><span class="icon icon-gift" aria-hidden="true"></span>Liste</button>
+      <button type="button" data-view-target="people"><span class="icon icon-users" aria-hidden="true"></span>Par personne</button>
+      <button type="button" data-view-target="board"><span class="icon icon-columns-3" aria-hidden="true"></span>Préparatifs</button>
     </div>
+    <div id="view-content"></div>
+    <noscript><p class="notice">Activez JavaScript pour ouvrir votre carnet de cadeaux.</p></noscript>
+  </main>
+
+  <div id="toast" class="toast" hidden>
+    <span id="toast-message" role="status"></span>
+    <button id="toast-action" type="button" class="button button-quiet" hidden>Annuler</button>
+    <button type="button" data-action="dismiss-toast" class="icon-button" aria-label="Fermer le message"><span class="icon icon-x" aria-hidden="true"></span></button>
   </div>
 
-  <div id="themeDialog" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="themeTitle">
-    <div class="modal theme-modal">
-      <div class="modal-header">
-        <h3 id="themeTitle">Choisir un thème</h3>
-        <button id="themeClose" class="modal-close" type="button" aria-label="Fermer">×</button>
-      </div>
-      <div id="themeGrid" class="theme-grid"></div>
+  <div class="mobile-add" id="mobile-add" hidden>
+    <button type="button" class="button button-primary" data-action="add"><span class="icon icon-plus" aria-hidden="true"></span>Ajouter un cadeau</button>
+  </div>
+
+  <dialog id="dialog" class="dialog" aria-labelledby="dialog-title">
+    <div class="dialog-inner">
+      <header class="dialog-header">
+        <h2 id="dialog-title"></h2>
+        <button class="icon-button" type="button" data-action="close-dialog" aria-label="Fermer"><span class="icon icon-x" aria-hidden="true"></span></button>
+      </header>
+      <div id="dialog-content"></div>
     </div>
-  </div>
-
-  <script src="vendor/chart.umd.min.js"></script>
-  <script src="charts.js"></script>
-  <script src="app.js"></script>
+  </dialog>
+  <input id="import-file" type="file" accept=".json,.csv,.tsv,.txt,application/json,text/csv" hidden>
 </body>
 </html>
