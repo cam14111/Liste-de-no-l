@@ -1,2213 +1,1146 @@
-const STORAGE_KEY = "xmas-gifts-v1";
-const STORAGE_META_KEY = "xmas-gifts-meta-v1";
-const THEME_STORAGE_KEY = "appThemeId";
-const DEFAULT_THEME_ID = "noel";
-const SCHEMA_VERSION = 1;
-const APP_VERSION = "2.0.0";
-const SHARE_HASH_PREFIX = "#s=";
+import {
+  STORAGE_KEY, LEGACY_KEY, LEGACY_META, THEMES, advanceGift, backupData, duplicateOf, fold, formatDate,
+  formatMoney, isoDate, mergeBackup, mergeGifts, migrateLegacy, newOccasion, normalizeGift,
+  normalizeState, parseDelimited, readMoney, safeUrl, stageOf, text, today, uid, uniqueNames,
+} from "./model.js";
+import {
+  decodeSnapshot, encodeSnapshot, makeSnapshot, parseRoomLink, randomGuestKey,
+  reservationApi, shareUrl, snapshotText, MAX_SHARED_GIFTS,
+} from "./sharing.js";
+import {
+  emptyState, giftRows, html, icon, progressLine, renderBoard, renderBudget, renderGiftDetails,
+  renderList, renderPeople,
+} from "./views.js";
 
-// Valeurs de statut autorisées (source de vérité pour la validation)
-const PURCHASE_VALUES = ["to_buy", "bought"];
-const DELIVERY_VALUES = ["none", "transit", "delivered", "na"];
-const WRAP_VALUES = ["not_wrapped", "wrapped"];
+const $ = (selector, root = document) => root.querySelector(selector);
+const dialog = $("#dialog");
+const content = $("#view-content");
+const dialogContent = $("#dialog-content");
+const defaultFilters = () => ({ filter: "buy", query: "", person: "", location: "", sort: "default", more: false });
+const preferences = { view: "list", selected: "", filters: defaultFilters() };
+let storageProblem = "";
+let storageDirty = false;
+let state = loadState();
+let shared = null;
+let shareSelection = null;
+let toastTimer;
+let toastAction;
+let dialogReturnFocus;
+let pollTimer;
+let roomGeneration = 0;
+const guestKeys = new Map();
 
-/**
- * Accès localStorage tolérant aux erreurs (mode privé, quota plein, stockage
- * désactivé). Ne jette jamais : l'application reste utilisable même sans
- * persistance.
- */
-const storage = {
-  available: (() => {
-    try {
-      const k = "__xmas_test__";
-      localStorage.setItem(k, "1");
-      localStorage.removeItem(k);
-      return true;
-    } catch (e) {
-      return false;
-    }
-  })(),
-  get(key) {
-    try {
-      return localStorage.getItem(key);
-    } catch (e) {
-      return null;
-    }
-  },
-  set(key, value) {
-    try {
-      localStorage.setItem(key, value);
-      return true;
-    } catch (e) {
-      console.error("Échec d'écriture localStorage", e);
-      if (e && (e.name === "QuotaExceededError" || e.code === 22)) {
-        showMessage("Stockage plein : impossible d'enregistrer.");
-      }
-      return false;
-    }
-  },
-  remove(key) {
-    try {
-      localStorage.removeItem(key);
-    } catch (e) {
-      /* ignore */
-    }
-  },
-};
-
-/** Échappe le HTML pour empêcher toute injection (XSS) dans innerHTML. */
-function escapeHtml(value) {
-  if (value == null) return "";
-  return String(value)
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
+function readStorage(key) {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    storageProblem = "Le navigateur bloque le stockage local. Les changements restent en mémoire.";
+    return null;
+  }
 }
 
-/** N'autorise que les URLs http(s) absolues ; bloque javascript:, data:, relatif, etc. */
-function sanitizeUrl(url) {
-  if (!url || typeof url !== "string") return "";
-  const trimmed = url.trim();
-  if (!trimmed) return "";
+function writeStorage(key, value) {
   try {
-    const parsed = new URL(trimmed); // absolue requise : lève une erreur sinon
-    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
-      return parsed.href;
+    localStorage.setItem(key, value);
+    return true;
+  } catch {
+    storageProblem = "Le navigateur n’a pas pu enregistrer vos changements. Exportez une sauvegarde pour les conserver.";
+    return false;
+  }
+}
+
+function fromJson(raw) {
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+function preserveLocalData(key, raw) {
+  if (raw && writeStorage(`${key}-recovery-${Date.now()}`, raw)) {
+    storageProblem = "Une copie des données illisibles a été gardée dans le stockage de ce navigateur.";
+  }
+}
+
+function loadState() {
+  const saved = readStorage(STORAGE_KEY);
+  const parsed = fromJson(saved);
+  const normalized = normalizeState(parsed);
+  if (normalized) {
+    const rawCount = parsed.occasions.reduce((count, item) => count + (Array.isArray(item?.gifts) ? item.gifts.length : 0), 0);
+    const validCount = normalized.occasions.reduce((count, item) => count + item.gifts.length, 0);
+    if (parsed.occasions.length !== normalized.occasions.length || rawCount !== validCount) preserveLocalData(STORAGE_KEY, saved);
+    return normalized;
+  }
+  if (saved) preserveLocalData(STORAGE_KEY, saved);
+  const legacyRaw = readStorage(LEGACY_KEY);
+  const legacy = fromJson(legacyRaw);
+  if (legacyRaw && !Array.isArray(legacy)) preserveLocalData(LEGACY_KEY, legacyRaw);
+  const initial = migrateLegacy(Array.isArray(legacy) ? legacy : [], fromJson(readStorage(LEGACY_META)), readStorage("appThemeId"));
+  storageDirty = !writeStorage(STORAGE_KEY, JSON.stringify(initial));
+  return initial;
+}
+
+function localOccasion(source = state, id = source.activeId) {
+  return source.occasions.find(occasion => occasion.id === id);
+}
+
+function activeOccasion() {
+  if (!shared) return localOccasion();
+  const gifts = shared.gifts ?? [];
+  return {
+    id: "shared", title: shared.title || "Liste partagée", theme: "noel", gifts,
+    people: uniqueNames(gifts.map(gift => gift.recipient)), locations: uniqueNames(gifts.map(gift => gift.location)), budgets: [],
+  };
+}
+
+async function commit(change) {
+  const apply = () => {
+    const latest = storageDirty ? state : normalizeState(fromJson(readStorage(STORAGE_KEY))) ?? state;
+    const updated = structuredClone(latest);
+    const result = change(updated);
+    if (result === false) {
+      state = latest;
+      render();
+      return false;
     }
-  } catch (e) {
-    /* URL invalide ou relative */
+    const saved = writeStorage(STORAGE_KEY, JSON.stringify(updated));
+    if (saved && storageDirty) storageProblem = "";
+    storageDirty = !saved;
+    state = updated;
+    render();
+    return result ?? true;
+  };
+  return navigator.locks?.request ? navigator.locks.request(STORAGE_KEY, apply) : apply();
+}
+
+function resetView() {
+  preferences.view = "list";
+  preferences.selected = "";
+  preferences.filters = defaultFilters();
+}
+
+function selectedGifts(occasion) {
+  const { filter, query, person, location, sort } = preferences.filters;
+  const needle = fold(query);
+  const gifts = occasion.gifts.filter(gift => {
+    const stage = stageOf(gift)[0];
+    const matchesStage = filter === "all" || filter === "idea" && gift.purchaseStatus === "idea"
+      || filter === stage && (filter !== "buy" || gift.purchaseStatus !== "idea");
+    return matchesStage && (!person || fold(gift.recipient) === fold(person)) && (!location || fold(gift.location) === fold(location))
+      && (!needle || [gift.giftName, gift.recipient, gift.location, gift.notes].some(value => fold(value).includes(needle)));
+  });
+  const locale = (a, b) => a.localeCompare(b, "fr", { sensitivity: "base" });
+  if (sort === "name") return gifts.sort((a, b) => locale(a.recipient, b.recipient));
+  if (sort === "shop") return gifts.sort((a, b) => locale(a.location, b.location));
+  if (sort === "price") return gifts.sort((a, b) => (b.actual ?? b.planned ?? -1) - (a.actual ?? a.planned ?? -1));
+  if (sort === "delivery") return gifts.sort((a, b) => locale(a.eta || "9999-12-31", b.eta || "9999-12-31"));
+  return gifts.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+}
+
+function render() {
+  const occasion = activeOccasion();
+  const readOnly = Boolean(shared || occasion.archived);
+  const view = shared ? "list" : preferences.view;
+  const page = document.documentElement;
+  page.dataset.theme = occasion.theme;
+  page.dataset.view = view;
+  page.dataset.shared = String(Boolean(shared));
+  document.querySelector('meta[name="theme-color"]').content = view === "board" ? "#102420" : "#f8f4eb";
+  document.title = `${occasion.title} — Atelier Noël`;
+  $("#occasion-title").textContent = occasion.title;
+  $("#intro-progress").innerHTML = !shared && view !== "budget" && view !== "people" ? progressLine(occasion.gifts)
+    : !shared && view === "budget" ? '<p class="progress-label">Budget des cadeaux</p>' : "";
+  $("#storage-warning").hidden = !storageProblem;
+  $("#storage-warning").textContent = storageProblem;
+  $("#main-nav").hidden = Boolean(shared);
+  $("#header-menu").hidden = Boolean(shared);
+  $("#header-share").hidden = Boolean(shared || !occasion.gifts.length);
+  $("#desktop-add").hidden = readOnly;
+  $("#mobile-add").hidden = readOnly;
+  $("#leave-shared").hidden = !shared;
+  $("#view-switcher").hidden = Boolean(shared || view === "budget");
+  for (const button of document.querySelectorAll("[data-view-target]")) {
+    const active = button.dataset.viewTarget === view || button.closest("#main-nav") && button.dataset.viewTarget === "list" && view !== "budget";
+    if (button.closest("#main-nav")) {
+      if (active) button.setAttribute("aria-current", "page");
+      else button.removeAttribute("aria-current");
+    } else button.setAttribute("aria-pressed", String(Boolean(active)));
+  }
+
+  $("#mode-notice").innerHTML = shared ? sharedNotice() : occasion.archived
+    ? `<div class="notice">${icon("archive")}<span>Occasion archivée</span><button type="button" class="button button-outline" data-action="restore-occasion">Restaurer</button></div>`
+    : "";
+  if (shared) {
+    content.innerHTML = shared.loading ? '<p class="inline-empty" role="status">Ouverture de la liste…</p>'
+      : shared.error && !shared.gifts ? emptyState("Liste indisponible", html(shared.error),
+        shared.kind === "live" ? '<button type="button" class="button button-outline" data-action="refresh-room">Réessayer</button>' : "")
+        : giftRows(occasion.gifts, { readOnly: true, reservations: shared.kind === "live" ? shared.reservations : null });
+  } else if (view === "people") {
+    preferences.selected = occasion.people.find(person => fold(person) === fold(preferences.selected)) ?? occasion.people[0] ?? "";
+    content.innerHTML = renderPeople(occasion, preferences.selected, readOnly);
+  } else if (view === "board") {
+    content.innerHTML = renderBoard(occasion, readOnly);
+  } else if (view === "budget") {
+    content.innerHTML = renderBudget(occasion, readOnly);
+  } else {
+    content.innerHTML = renderList(occasion, selectedGifts(occasion), preferences.filters, readOnly);
+  }
+}
+
+function renderSearchResults() {
+  const occasion = activeOccasion();
+  const template = document.createElement("template");
+  template.innerHTML = renderList(occasion, selectedGifts(occasion), preferences.filters, occasion.archived);
+  $("#gift-results").replaceChildren(...$("#gift-results", template.content).childNodes);
+}
+
+function sharedNotice() {
+  if (shared.kind === "snapshot" && shared.gifts) {
+    return `<div class="notice">${icon("share")}<span>Liste partagée · Lecture seule</span><button type="button" class="button button-outline" data-action="import-shared">Ajouter à mon carnet</button></div>`;
+  }
+  if (shared.kind === "live" && shared.gifts) {
+    return `<div class="notice">${icon("gift")}<span>${shared.error ? html(shared.error) : "Réservez un cadeau pour éviter les doublons."}</span><button type="button" class="button button-outline" data-action="refresh-room">Actualiser</button></div>`;
   }
   return "";
 }
 
-/** Valide et normalise un cadeau issu du stockage/import. Renvoie null si invalide. */
-function normalizeGift(raw) {
-  if (!raw || typeof raw !== "object") return null;
-  const recipient = typeof raw.recipient === "string" ? raw.recipient.trim() : "";
-  const location = typeof raw.location === "string" ? raw.location.trim() : "";
-  const giftName = typeof raw.giftName === "string" ? raw.giftName.trim() : "";
-  if (!recipient || !location || !giftName) return null;
+function toast(message, action) {
+  clearTimeout(toastTimer);
+  toastAction = action;
+  $("#toast").hidden = false;
+  $("#toast-message").textContent = message;
+  $("#toast-action").hidden = !action;
+  if (action) $("#toast-action").textContent = action.label || "Annuler";
+  toastTimer = setTimeout(hideToast, action ? 9500 : 5200);
+}
 
-  // parsePrice couvre nombres et chaînes (négatifs/NaN → 0).
-  const price = parsePrice(raw.price);
+function hideToast() {
+  clearTimeout(toastTimer);
+  $("#toast").hidden = true;
+  toastAction = null;
+}
 
+function showDialog(title, body) {
+  const alreadyOpen = dialog.open;
+  if (!alreadyOpen) dialogReturnFocus = document.activeElement;
+  $("#dialog-title").textContent = title;
+  dialogContent.innerHTML = body + '<p class="form-error" id="dialog-error" role="alert" hidden></p>';
+  if (!alreadyOpen) dialog.showModal();
+  const focus = $("[autofocus]", dialogContent) ?? $("#dialog-title");
+  if (focus.id === "dialog-title") focus.tabIndex = -1;
+  focus.focus();
+}
+
+function closeDialog() {
+  if (dialog.open) dialog.close();
+}
+
+dialog.addEventListener("close", () => {
+  shareSelection = null;
+  if (dialogReturnFocus?.isConnected) dialogReturnFocus.focus();
+  else if (!dialog.open) $("#main").focus();
+});
+dialog.addEventListener("click", event => {
+  if (event.target === dialog) closeDialog();
+});
+
+function changeView(view) {
+  if (shared) return;
+  preferences.view = view;
+  render();
+  window.scrollTo({ top: 0 });
+  $("#main").scrollTop = 0;
+  if (document.activeElement === document.body) $("#main").focus({ preventScroll: true });
+}
+
+function fieldMoney(cents) {
+  return cents === null || cents === undefined ? "" : (cents / 100).toLocaleString("fr-FR", { useGrouping: false, maximumFractionDigits: 2 });
+}
+
+function currencyInput(name, label, value, placeholder = "0,00") {
+  return `<label class="field">${label}<span class="currency-field"><input name="${name}" inputmode="decimal" maxlength="16" value="${html(fieldMoney(value))}" placeholder="${placeholder}"><span aria-hidden="true">€</span></span></label>`;
+}
+
+function optionsMarkup(values, selected) {
+  return values.map(([id, label]) => `<option value="${html(id)}" ${id === selected ? "selected" : ""}>${html(label)}</option>`).join("");
+}
+
+function formError(form, error) {
+  $("[data-form-error]", form).textContent = error.message || String(error);
+}
+
+function moneyFromForm(formData, name, label) {
+  const raw = formData.get(name);
+  const cents = readMoney(raw);
+  if (raw?.trim() && cents === null) throw new Error(`${label} doit être un montant positif avec deux décimales au maximum.`);
+  return cents;
+}
+
+function openGiftForm({ person = "", gift, duplicate = false } = {}) {
+  const occasion = activeOccasion();
+  if (shared || occasion.archived) return;
+  const source = gift ?? {};
+  const defaults = duplicate ? { ...source, actual: null, purchaseStatus: "idea", deliveryStatus: "none", wrapStatus: "not_wrapped", eta: "" } : source;
+  const editing = Boolean(gift && !duplicate);
+  showDialog(editing ? "Modifier le cadeau" : duplicate ? "Dupliquer le cadeau" : "Ajouter un cadeau", `
+    <form id="gift-form" data-occasion="${html(occasion.id)}" data-id="${html(editing ? gift.id : "")}" data-updated="${html(editing ? gift.updatedAt : "")}">
+      <label class="field">Cadeau ou idée<input name="giftName" required maxlength="120" value="${html(defaults.giftName)}" placeholder="Ex. Écharpe en laine" autofocus></label>
+      <label class="field">Destinataire<input name="recipient" list="recipient-options" required maxlength="80" autocomplete="off" value="${html(defaults.recipient || person)}" placeholder="Choisir ou saisir un prénom"></label>
+      <datalist id="recipient-options">${occasion.people.map(name => `<option>${html(name)}</option>`).join("")}</datalist>
+      ${editing || duplicate ? "" : `<label class="field">Étape<select name="purchaseStatus">${optionsMarkup([["idea", "Idée à garder"], ["to_buy", "À acheter"]], "idea")}</select></label>`}
+      <details class="form-details" ${editing || duplicate ? "open" : ""}><summary>Détails du cadeau</summary>
+        <div class="fields-grid">
+          <label class="field">Magasin ou lieu<input name="location" list="location-options" maxlength="80" value="${html(defaults.location)}" placeholder="Facultatif"></label>
+          <datalist id="location-options">${occasion.locations.map(name => `<option>${html(name)}</option>`).join("")}</datalist>
+          ${currencyInput("planned", "Prix prévu", defaults.planned)}
+          ${editing ? currencyInput("actual", "Prix payé", defaults.actual) : ""}
+          <label class="field">Date de livraison prévue<input name="eta" type="date" value="${html(defaults.eta)}"></label>
+          ${editing || duplicate ? `<label class="field">Achat<select name="purchaseStatus">${optionsMarkup([["idea", "Idée"], ["to_buy", "À acheter"], ["bought", "Acheté"]], defaults.purchaseStatus)}</select></label>
+          <label class="field">Livraison<select name="deliveryStatus">${optionsMarkup([["none", "En attente"], ["transit", "En transit"], ["delivered", "Reçu"], ["na", "Sans livraison"]], defaults.deliveryStatus)}</select></label>
+          <label class="field">Emballage<select name="wrapStatus">${optionsMarkup([["not_wrapped", "À emballer"], ["wrapped", "Emballé"]], defaults.wrapStatus)}</select></label>` : ""}
+        </div>
+        <label class="field">Lien du produit<input name="link" type="url" maxlength="2048" placeholder="https://…" value="${html(defaults.link)}"></label>
+        <label class="field">Notes<textarea name="notes" rows="3" maxlength="2000" placeholder="Couleur, taille, idée de dernière minute…">${html(defaults.notes)}</textarea></label>
+      </details>
+      <div id="gift-history"></div>
+      <p class="form-error" data-form-error role="alert"></p>
+      <div class="dialog-actions"><button type="submit" class="button button-primary">Enregistrer</button><button type="button" class="button button-quiet" data-action="close-dialog">Annuler</button></div>
+    </form>`);
+  renderHistoryHint($("#gift-form"), occasion.id);
+}
+
+function matchHistory(giftName, recipient, currentId) {
+  if (!fold(recipient)) return [];
+  return state.occasions.filter(occasion => occasion.id !== currentId && occasion.archived).flatMap(occasion =>
+    occasion.gifts.filter(gift => fold(gift.recipient) === fold(recipient) && (!giftName || fold(gift.giftName) === fold(giftName)))
+      .map(gift => `${gift.giftName} (${occasion.title})`)).slice(0, 5);
+}
+
+function renderHistoryHint(form, occasionId) {
+  const history = matchHistory(form.elements.giftName.value, form.elements.recipient.value, occasionId);
+  $("#gift-history", form).innerHTML = history.length ? `<p class="history-note">${icon("archive")}Déjà dans les archives · ${html(history.join(" · "))}</p>` : "";
+}
+
+async function saveGift(form) {
+  const fields = new FormData(form);
+  const occasionId = form.dataset.occasion;
+  const giftId = form.dataset.id;
+  const link = fields.get("link")?.trim() ?? "";
+  if (link && !safeUrl(link)) throw new Error("Saisissez un lien complet commençant par https:// ou http://.");
+  const planned = moneyFromForm(fields, "planned", "Le prix prévu");
+  const actual = moneyFromForm(fields, "actual", "Le prix payé");
   const now = new Date().toISOString();
-  return {
-    id: typeof raw.id === "string" && raw.id ? raw.id : createId(),
-    recipient,
-    location,
-    giftName,
-    price: round(price),
-    purchaseStatus: PURCHASE_VALUES.includes(raw.purchaseStatus) ? raw.purchaseStatus : "to_buy",
-    deliveryStatus: DELIVERY_VALUES.includes(raw.deliveryStatus) ? raw.deliveryStatus : "none",
-    wrapStatus: WRAP_VALUES.includes(raw.wrapStatus) ? raw.wrapStatus : "not_wrapped",
-    link: typeof raw.link === "string" ? raw.link.trim() : "",
-    notes: typeof raw.notes === "string" ? raw.notes.trim() : "",
-    createdAt: typeof raw.createdAt === "string" ? raw.createdAt : now,
-    updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : now,
-  };
-}
-
-// Définition des thèmes
-const THEMES = {
-  noel: {
-    id: "noel",
-    label: "Noël",
-    emoji: "🎄",
-    title: "Atelier Noël",
-    subtitle: "Suivi des cadeaux",
-    palette: {
-      primary: "#0f3d3e",
-      secondary: "#124748",
-      accent: "#73ffc6",
-      bg: "#061a1d",
-      surface: "#0f3d3e",
-      text: "#e9f5f2",
-      mutedText: "#9fb3b5",
-      border: "rgba(255, 255, 255, 0.08)",
-      onPrimary: "#e9f5f2"
-    },
-    pattern: "snowflakes",
-    isDark: true
-  },
-  valentine: {
-    id: "valentine",
-    label: "Saint-Valentin",
-    emoji: "💘",
-    title: "Cadeaux St-Valentin",
-    subtitle: "Pour mon amour",
-    palette: {
-      primary: "#D81B60",
-      secondary: "#F8BBD0",
-      accent: "#8E24AA",
-      bg: "#FFF7FA",
-      surface: "#FFFFFF",
-      text: "#2B2B2B",
-      mutedText: "#6B6B6B",
-      border: "#F3C6D6",
-      onPrimary: "#FFFFFF"
-    },
-    pattern: "hearts",
-    isDark: false
-  },
-  birthday: {
-    id: "birthday",
-    label: "Anniversaire",
-    emoji: "🎂",
-    title: "Cadeaux Anniversaire",
-    subtitle: "Joyeux anniversaire !",
-    palette: {
-      primary: "#7C3AED",
-      secondary: "#FDE68A",
-      accent: "#22C55E",
-      bg: "#FAFAFF",
-      surface: "#FFFFFF",
-      text: "#1F2937",
-      mutedText: "#6B7280",
-      border: "#E5E7EB",
-      onPrimary: "#FFFFFF"
-    },
-    pattern: "confetti",
-    isDark: false
-  },
-  meeting_anniversary: {
-    id: "meeting_anniversary",
-    label: "Anniversaire de rencontre",
-    emoji: "✨",
-    title: "Notre Rencontre",
-    subtitle: "Un moment magique",
-    palette: {
-      primary: "#B45309",
-      secondary: "#FCE7C3",
-      accent: "#0EA5E9",
-      bg: "#FFFBF5",
-      surface: "#FFFFFF",
-      text: "#2A2A2A",
-      mutedText: "#6B6B6B",
-      border: "#F3D9B1",
-      onPrimary: "#FFFFFF"
-    },
-    pattern: "stars",
-    isDark: false
-  },
-  wedding_anniversary: {
-    id: "wedding_anniversary",
-    label: "Anniversaire de mariage",
-    emoji: "💍",
-    title: "Notre Mariage",
-    subtitle: "Célébrons notre amour",
-    palette: {
-      primary: "#0F172A",
-      secondary: "#E2E8F0",
-      accent: "#D4AF37",
-      bg: "#F8FAFC",
-      surface: "#FFFFFF",
-      text: "#0B1220",
-      mutedText: "#475569",
-      border: "#CBD5E1",
-      onPrimary: "#FFFFFF"
-    },
-    pattern: "monogram",
-    isDark: false
-  },
-  neutral: {
-    id: "neutral",
-    label: "Neutre",
-    emoji: "🗓️",
-    title: "Liste Cadeaux",
-    subtitle: "Suivi des achats",
-    palette: {
-      primary: "#2563EB",
-      secondary: "#E5E7EB",
-      accent: "#10B981",
-      bg: "#F7F7F8",
-      surface: "#FFFFFF",
-      text: "#111827",
-      mutedText: "#6B7280",
-      border: "#D1D5DB",
-      onPrimary: "#FFFFFF"
-    },
-    pattern: "none",
-    isDark: false
-  }
-};
-
-// Gestionnaire de thèmes
-const ThemeManager = {
-  themes: THEMES,
-  currentThemeId: null,
-
-  init() {
-    const saved = storage.get(THEME_STORAGE_KEY);
-    const themeId = (saved && this.themes[saved]) ? saved : DEFAULT_THEME_ID;
-    this.apply(themeId);
-  },
-
-  apply(themeId) {
-    const theme = this.themes[themeId];
-    if (!theme) return;
-
-    this.currentThemeId = themeId;
-    const root = document.documentElement;
-
-    // Appliquer les couleurs de la palette
-    Object.entries(theme.palette).forEach(([key, value]) => {
-      root.style.setProperty(`--color-${key}`, value);
+  const result = await commit(draft => {
+    const occasion = localOccasion(draft, occasionId);
+    if (!occasion || occasion.archived) return false;
+    const existing = occasion.gifts.find(gift => gift.id === giftId);
+    if (giftId && existing?.updatedAt !== form.dataset.updated) return false;
+    const recipient = text(fields.get("recipient"), 80);
+    const gift = normalizeGift({
+      ...Object.fromEntries(fields), id: existing?.id ?? uid(), createdAt: existing?.createdAt ?? now, updatedAt: now,
+      recipient: occasion.people.find(person => fold(person) === fold(recipient)) ?? recipient,
+      planned, actual, link,
     });
-
-    // Data attributes pour les sélecteurs CSS
-    root.dataset.themeId = themeId;
-    root.dataset.themeDark = theme.isDark;
-    root.dataset.themePattern = theme.pattern || "none";
-
-    // Persister le choix
-    storage.set(THEME_STORAGE_KEY, themeId);
-
-    // Mettre à jour le meta theme-color
-    const metaTheme = document.querySelector('meta[name="theme-color"]');
-    if (metaTheme) {
-      metaTheme.setAttribute("content", theme.palette.primary);
+    if (!gift) throw new Error("Indiquez le cadeau et son destinataire.");
+    const duplicate = duplicateOf(occasion.gifts, gift);
+    const unchangedIdentity = existing && fold(existing.giftName) === fold(gift.giftName) && fold(existing.recipient) === fold(gift.recipient);
+    if (duplicate && !unchangedIdentity && form.dataset.confirm !== JSON.stringify([fold(gift.recipient), fold(gift.giftName)])) {
+      const error = new Error(`« ${duplicate.giftName} » existe déjà pour ${duplicate.recipient}. Appuyez de nouveau sur Enregistrer pour ajouter quand même.`);
+      error.confirm = JSON.stringify([fold(gift.recipient), fold(gift.giftName)]);
+      throw error;
     }
-
-    // Mettre à jour le logo emoji
-    const logo = document.querySelector(".logo");
-    if (logo) {
-      logo.textContent = theme.emoji;
-    }
-
-    // Mettre à jour le titre et sous-titre du header
-    const brandTitle = document.querySelector(".brand-text strong");
-    const brandSubtitle = document.querySelector(".brand-text small");
-    if (brandTitle && theme.title) {
-      brandTitle.textContent = theme.title;
-    }
-    if (brandSubtitle && theme.subtitle) {
-      brandSubtitle.textContent = theme.subtitle;
-    }
-
-    // Mettre à jour les charts si la fonction existe
-    if (typeof window.updateChartsForTheme === "function") {
-      window.updateChartsForTheme(theme);
-    }
-  },
-
-  getCurrentTheme() {
-    return this.themes[this.currentThemeId];
-  },
-
-  listThemes() {
-    return Object.values(this.themes);
-  },
-
-  getThemeId() {
-    return this.currentThemeId;
-  },
-
-  setThemeId(id) {
-    this.apply(id);
+    if (existing) occasion.gifts[occasion.gifts.indexOf(existing)] = gift;
+    else occasion.gifts.push(gift);
+    occasion.people = uniqueNames([...occasion.people, gift.recipient]);
+    occasion.locations = uniqueNames([...occasion.locations, gift.location]);
+    return { gift, editing: Boolean(existing) };
+  });
+  if (!result) throw new Error("Cette occasion ou ce cadeau a changé dans un autre onglet.");
+  const { gift, editing } = result;
+  if (preferences.view === "list") {
+    const nextFilter = gift.purchaseStatus === "idea" ? "idea" : stageOf(gift)[0];
+    preferences.filters = { ...defaultFilters(), filter: nextFilter, more: !["buy", "wrap", "all"].includes(nextFilter) };
   }
-};
-const form = document.getElementById("giftForm");
-const giftListEl = document.getElementById("giftList");
-const tabs = document.querySelectorAll(".tabs .tab");
-const panels = document.querySelectorAll(".panel");
-const snackbar = document.getElementById("snackbar");
-const confirmDialog = document.getElementById("confirmDialog");
-const confirmMessage = document.getElementById("confirmMessage");
-const confirmOk = document.getElementById("confirmOk");
-const confirmCancel = document.getElementById("confirmCancel");
-const confirmClose = document.getElementById("confirmClose");
-const themeBtn = document.getElementById("themeBtn");
-const themeDialog = document.getElementById("themeDialog");
-const themeGrid = document.getElementById("themeGrid");
-const themeClose = document.getElementById("themeClose");
-const recipientSelect = document.getElementById("recipient");
-const locationSelect = document.getElementById("location");
-
-const shareDialog = document.getElementById("shareDialog");
-const shareClose = document.getElementById("shareClose");
-const shareLinkBtn = document.getElementById("shareLinkBtn");
-const shareTextBtn = document.getElementById("shareTextBtn");
-const sharedBanner = document.getElementById("sharedBanner");
-const sharedImportBtn = document.getElementById("sharedImportBtn");
-const sharedExitBtn = document.getElementById("sharedExitBtn");
-const toggleFiltersBtn = document.getElementById("toggleFiltersBtn");
-const filtersBlock = document.getElementById("filtersBlock");
-
-const searchInput = document.getElementById("searchInput");
-const filterRecipient = document.getElementById("filterRecipient");
-const filterLocation = document.getElementById("filterLocation");
-const filterPurchase = document.getElementById("filterPurchase");
-const filterDelivery = document.getElementById("filterDelivery");
-const filterWrap = document.getElementById("filterWrap");
-const sortGifts = document.getElementById("sortGifts");
-const exportBtn = document.getElementById("exportBtn");
-const importBtn = document.getElementById("importBtn");
-const importFileInput = document.getElementById("importFileInput");
-const shareBtn = document.getElementById("shareBtn");
-const costSortSelect = document.getElementById("costSort");
-const locationSortSelect = document.getElementById("locationSort");
-
-const newRecipientInput = document.getElementById("newRecipientInput");
-const newLocationInput = document.getElementById("newLocationInput");
-const recipientTagList = document.getElementById("recipientTagList");
-const locationTagList = document.getElementById("locationTagList");
-
-let state = {
-  gifts: [],
-  editingId: null,
-  recipients: [],
-  locations: [],
-};
-
-let confirmResolver = null;
-let lastFocusedElement = null;
-let snackbarTimer = null;
-
-/**
- * Mode « liste partagée » : la liste reçue via un lien (#s=...) remplace
- * temporairement l'état en mémoire, en lecture seule. Aucune écriture
- * localStorage tant que ce mode est actif ; on recharge les données
- * personnelles depuis le stockage en quittant.
- */
-let sharedMode = false;
-
-const statusLabels = {
-  purchase: {
-    to_buy: "À acheter",
-    bought: "Acheté",
-  },
-  delivery: {
-    none: "Non commandé",
-    transit: "En transit",
-    delivered: "Livré",
-    na: "Aucun besoin",
-  },
-  wrap: {
-    not_wrapped: "Pas emballé",
-    wrapped: "Emballé",
-  },
-};
-
-const statusTone = {
-  purchase: {
-    to_buy: "danger",
-    bought: "success",
-  },
-  delivery: {
-    none: "danger",
-    transit: "warning",
-    delivered: "success",
-    na: "success",
-  },
-  wrap: {
-    not_wrapped: "danger",
-    wrapped: "success",
-  },
-};
-
-const statusFieldLabels = {
-  purchase: "Achat",
-  delivery: "Livraison",
-  wrap: "Emballage",
-};
-
-init();
-
-function init() {
-  ThemeManager.init();
-  bindEvents();
-  loadData();
-  renderFilters();
-  renderManagedLists();
-  renderGiftList();
-  renderDashboard();
-  updateFiltersToggleCount();
-  registerServiceWorker();
-  maybeEnterSharedModeFromHash();
+  if (preferences.view === "people") preferences.selected = gift.recipient;
+  closeDialog();
+  render();
+  toast(editing ? "Cadeau mis à jour." : gift.purchaseStatus === "idea" ? "Idée enregistrée." : "Cadeau ajouté.");
 }
 
-function bindEvents() {
-  tabs.forEach((tab) => {
-    tab.addEventListener("click", () => switchPanel(tab.dataset.target));
-  });
+function showGift(gift) {
+  const occasion = activeOccasion();
+  showDialog(gift.giftName, renderGiftDetails(gift, {
+    readOnly: Boolean(shared || occasion.archived),
+    history: shared ? [] : matchHistory(gift.giftName, gift.recipient, occasion.id),
+  }));
+}
 
-  document.getElementById("goToFormBtn").addEventListener("click", () => {
-    // Repart d'un formulaire vierge si une édition avait été abandonnée.
-    if (state.editingId) resetForm();
-    switchPanel("formPanel");
-  });
+function markGift(gift) {
+  if (gift.purchaseStatus === "idea") return changeGift(gift, value => ({ ...value, purchaseStatus: "to_buy" }), "Idée placée dans les cadeaux à acheter.");
+  if (stageOf(gift)[0] !== "buy") {
+    const [, label] = stageOf(gift);
+    return changeGift(gift, advanceGift, label === "En livraison" ? "Cadeau marqué comme reçu." : "Cadeau marqué comme emballé.");
+  }
+  const method = gift.eta || gift.deliveryStatus === "transit" ? "delivery" : "store";
+  return changeGift(gift, item => advanceGift(item, method), "Cadeau marqué comme acheté.");
+}
 
-  document.getElementById("backToListBtn")?.addEventListener("click", () => {
-    resetForm();
-    switchPanel("listPanel");
-  });
+function openPurchase(gift) {
+  if (stageOf(gift)[0] !== "buy") return;
+  showDialog("Enregistrer un achat", `<form id="purchase-form" data-id="${html(gift.id)}" data-updated="${html(gift.updatedAt)}">
+    <p class="detail-intro">${html(gift.giftName)} · ${html(gift.recipient)}</p>
+    <label class="field">Comment le recevrez-vous ?<select name="method" autofocus>
+      <option value="store" ${!gift.eta && gift.deliveryStatus !== "transit" ? "selected" : ""}>Je l’ai déjà · Sans livraison</option>
+      <option value="delivery" ${gift.eta || gift.deliveryStatus === "transit" ? "selected" : ""}>Livraison à suivre</option></select></label>
+    ${currencyInput("actual", "Prix payé", null, gift.planned === null ? "Facultatif" : fieldMoney(gift.planned))}
+    ${gift.planned === null ? "" : `<p class="muted">Prix prévu · ${formatMoney(gift.planned)}</p>`}
+    <p class="form-error" data-form-error role="alert"></p>
+    <div class="dialog-actions"><button class="button button-primary" type="submit">Marquer acheté</button><button class="button button-quiet" type="button" data-action="close-dialog">Annuler</button></div>
+  </form>`);
+}
 
-  document.getElementById("clearFiltersBtn").addEventListener("click", () => {
-    if (searchInput) searchInput.value = "";
-    filterRecipient.value = "";
-    filterLocation.value = "";
-    filterPurchase.value = "";
-    filterDelivery.value = "";
-    filterWrap.value = "";
-    if (sortGifts) sortGifts.value = "";
-    updateFiltersToggleCount();
-    renderGiftList();
+async function changeGift(previous, transform, message) {
+  const occasionId = state.activeId;
+  const updatedAt = new Date().toISOString();
+  const changed = await commit(draft => {
+    const occasion = localOccasion(draft, occasionId);
+    const index = occasion?.gifts.findIndex(item => item.id === previous.id) ?? -1;
+    if (index < 0 || occasion.archived) return false;
+    const gift = occasion.gifts[index];
+    if (gift.updatedAt !== previous.updatedAt) return false;
+    occasion.gifts[index] = { ...transform(gift), updatedAt };
+    return true;
   });
-
-  [filterRecipient, filterLocation, filterPurchase, filterDelivery, filterWrap].forEach((select) => {
-    select.addEventListener("change", () => {
-      updateFiltersToggleCount();
-      renderGiftList();
+  if (!changed) throw new Error("Ce cadeau a changé. Vérifiez son nouvel état.");
+  if (dialog.open) closeDialog();
+  else if (document.activeElement === document.body) {
+    const next = [...content.querySelectorAll(".gift-next")].find(button => button.dataset.id === previous.id)
+      ?? $(".gift-next", content) ?? $("#main");
+    next.focus({ preventScroll: true });
+  }
+  toast(message, { run: async () => {
+    const restored = await commit(draft => {
+      const occasion = localOccasion(draft, occasionId);
+      const index = occasion?.gifts.findIndex(item => item.id === previous.id && item.updatedAt === updatedAt) ?? -1;
+      if (index < 0 || occasion.archived) return false;
+      occasion.gifts[index] = { ...previous, updatedAt: new Date().toISOString() };
+      return true;
     });
+    toast(restored ? "Changement annulé." : "Ce cadeau a changé depuis cette action.");
+  } });
+}
+
+function confirmDelete(gift) {
+  showDialog("Supprimer le cadeau ?", `<p>« ${html(gift.giftName)} » sera retiré de cette occasion.</p>
+    <div class="dialog-actions"><button type="button" class="button button-primary danger" data-action="confirm-delete" data-id="${html(gift.id)}">Supprimer</button><button type="button" class="button button-quiet" data-action="close-dialog" autofocus>Annuler</button></div>`);
+}
+
+async function deleteGift(gift) {
+  const occasionId = state.activeId;
+  const removed = await commit(draft => {
+    const occasion = localOccasion(draft, occasionId);
+    const index = occasion?.gifts.findIndex(item => item.id === gift.id) ?? -1;
+    if (index < 0 || occasion.archived || occasion.gifts[index].updatedAt !== gift.updatedAt) return false;
+    return occasion.gifts.splice(index, 1)[0];
   });
-
-  toggleFiltersBtn?.addEventListener("click", () => {
-    const open = filtersBlock?.classList.toggle("open");
-    toggleFiltersBtn.setAttribute("aria-expanded", open ? "true" : "false");
-  });
-
-  // Synchronisation entre onglets/fenêtres : recharge l'état si un autre
-  // onglet a modifié les données (évite les écrasements croisés).
-  window.addEventListener("storage", (event) => {
-    if (event.key !== STORAGE_KEY && event.key !== STORAGE_META_KEY) return;
-    if (sharedMode) return;
-    reloadStateFromStorage();
-  });
-
-  // Permet d'ouvrir un lien de partage collé dans un onglet déjà ouvert.
-  window.addEventListener("hashchange", () => {
-    if (!sharedMode) maybeEnterSharedModeFromHash();
-  });
-
-  sharedImportBtn?.addEventListener("click", importSharedList);
-  sharedExitBtn?.addEventListener("click", () => {
-    exitSharedMode();
-    showMessage("Retour à votre liste.");
-  });
-
-  searchInput?.addEventListener("input", renderGiftList);
-  searchInput?.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && searchInput.value) {
-      searchInput.value = "";
-      renderGiftList();
-    }
-  });
-
-  exportBtn?.addEventListener("click", exportData);
-  shareBtn?.addEventListener("click", openShareDialog);
-  shareClose?.addEventListener("click", closeShareDialog);
-  shareDialog?.addEventListener("click", (event) => {
-    if (event.target === shareDialog) closeShareDialog();
-  });
-  shareLinkBtn?.addEventListener("click", async () => {
-    closeShareDialog();
-    await shareByLink();
-  });
-  shareTextBtn?.addEventListener("click", async () => {
-    closeShareDialog();
-    await shareSummary();
-  });
-  importBtn?.addEventListener("click", () => importFileInput?.click());
-  importFileInput?.addEventListener("change", (event) => {
-    const file = event.target.files && event.target.files[0];
-    handleImportFile(file);
-    event.target.value = ""; // permet de réimporter le même fichier
-  });
-
-  sortGifts?.addEventListener("change", () => {
-    updateFiltersToggleCount();
-    renderGiftList();
-  });
-  costSortSelect?.addEventListener("change", renderDashboard);
-  locationSortSelect?.addEventListener("change", renderDashboard);
-
-  document.getElementById("resetFormBtn").addEventListener("click", () => {
-    resetForm();
-    showMessage("Formulaire réinitialisé");
-  });
-
-  form.addEventListener("submit", handleSubmit);
-
-  document.getElementById("addRecipientBtn").addEventListener("click", () => {
-    addListItem("recipients", newRecipientInput.value);
-    newRecipientInput.value = "";
-  });
-
-  document.getElementById("addLocationBtn").addEventListener("click", () => {
-    addListItem("locations", newLocationInput.value);
-    newLocationInput.value = "";
-  });
-
-  giftListEl.addEventListener("click", handleBadgeClick);
-  giftListEl.addEventListener("keydown", handleBadgeKeydown);
-
-  if (confirmOk && confirmCancel) {
-    confirmOk.addEventListener("click", () => resolveConfirm(true));
-    confirmCancel.addEventListener("click", () => resolveConfirm(false));
-  }
-
-  if (confirmClose) {
-    confirmClose.addEventListener("click", () => resolveConfirm(false));
-  }
-
-  if (confirmDialog) {
-    confirmDialog.addEventListener("click", (event) => {
-      if (event.target === confirmDialog) resolveConfirm(false);
+  closeDialog();
+  if (!removed) return toast("Ce cadeau a déjà changé.");
+  toast("Cadeau supprimé.", { run: async () => {
+    const restored = await commit(draft => {
+      const occasion = localOccasion(draft, occasionId);
+      if (!occasion || occasion.archived || occasion.gifts.some(item => item.id === removed.id)) return false;
+      occasion.gifts.push(removed);
+      return true;
     });
-  }
-
-  window.addEventListener("keydown", (event) => {
-    if (event.key === "Escape") {
-      if (confirmResolver) {
-        resolveConfirm(false);
-      }
-      if (themeDialog?.classList.contains("show")) {
-        closeThemeDialog();
-      }
-      if (shareDialog?.classList.contains("show")) {
-        closeShareDialog();
-      }
-    }
-  });
-
-  window.addEventListener("keydown", handleModalFocusTrap);
-
-  // Theme dialog events
-  if (themeBtn) {
-    themeBtn.addEventListener("click", openThemeDialog);
-  }
-
-  if (themeClose) {
-    themeClose.addEventListener("click", closeThemeDialog);
-  }
-
-  if (themeDialog) {
-    themeDialog.addEventListener("click", (event) => {
-      if (event.target === themeDialog) closeThemeDialog();
-    });
-  }
-
-  if (themeGrid) {
-    themeGrid.addEventListener("click", (event) => {
-      const card = event.target.closest(".theme-card");
-      if (!card) return;
-      ThemeManager.apply(card.dataset.themeId);
-      renderThemeGrid();
-      showMessage(`Thème "${ThemeManager.getCurrentTheme().label}" appliqué`);
-    });
-  }
-
-  [newRecipientInput, newLocationInput].forEach((input) => {
-    input.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") {
-        e.preventDefault();
-        const type = input === newRecipientInput ? "recipients" : "locations";
-        addListItem(type, input.value);
-        input.value = "";
-      }
-    });
-  });
-
-  recipientTagList.addEventListener("click", handleTagRemove);
-  locationTagList.addEventListener("click", handleTagRemove);
+    toast(restored ? "Cadeau restauré." : "Impossible de restaurer ce cadeau.");
+  } });
 }
 
-function loadData() {
-  const savedGifts = storage.get(STORAGE_KEY);
-  const savedMeta = storage.get(STORAGE_META_KEY);
-  // Premier lancement réel = aucune donnée déjà stockée ET arrivée directe
-  // (pas via un lien de partage). On ne génère les cadeaux d'exemple que dans
-  // ce cas : un visiteur venu consulter le lien d'un proche ne doit pas se
-  // retrouver avec des cadeaux fantômes dans son stockage, ni au moment de la
-  // consultation, ni plus tard en ajoutant la liste à la sienne.
-  const firstRun = !savedGifts && !savedMeta && !hasIncomingShareLink();
-
-  if (savedGifts) {
-    try {
-      const parsed = JSON.parse(savedGifts);
-      if (Array.isArray(parsed)) {
-        const normalized = parsed.map(normalizeGift).filter(Boolean);
-        // Si la validation écarte des enregistrements, on conserve l'original
-        // par sécurité avant de réécrire la version nettoyée (pas de perte silencieuse).
-        if (normalized.length !== parsed.length) {
-          storage.set(`${STORAGE_KEY}-backup-${Date.now()}`, savedGifts);
-        }
-        state.gifts = normalized;
-      } else {
-        state.gifts = [];
-      }
-      persist(); // réécrit une version normalisée/nettoyée
-    } catch (e) {
-      console.error("Données cadeaux illisibles", e);
-      // On conserve une copie de secours au lieu d'écraser silencieusement.
-      storage.set(`${STORAGE_KEY}-corrupted-${Date.now()}`, savedGifts);
-      state.gifts = [];
-      showMessage("Données illisibles : une sauvegarde de secours a été créée.");
-    }
-  } else if (firstRun) {
-    state.gifts = getSeedData();
-    persist();
-  } else {
-    state.gifts = [];
-  }
-
-  if (savedMeta) {
-    try {
-      const parsed = JSON.parse(savedMeta);
-      state.recipients = Array.isArray(parsed.recipients)
-        ? parsed.recipients.filter((v) => typeof v === "string" && v.trim())
-        : [];
-      state.locations = Array.isArray(parsed.locations)
-        ? parsed.locations.filter((v) => typeof v === "string" && v.trim())
-        : [];
-    } catch (e) {
-      console.error("Métadonnées illisibles", e);
-      deriveListsFromGifts();
-    }
-  } else {
-    deriveListsFromGifts();
-    persistMeta();
-  }
-
-  ensureListsContainGifts();
-  persistMeta();
+function openBudget(person) {
+  const occasion = activeOccasion();
+  if (shared || occasion.archived) return;
+  const entry = occasion.budgets.find(budget => fold(budget.person) === fold(person));
+  showDialog(`Budget de ${person}`, `<form id="budget-form" data-occasion="${html(occasion.id)}" data-person="${html(person)}">
+    ${currencyInput("cap", "Plafond pour cette occasion", entry?.cents, "Sans plafond")}
+    <p class="muted">Laissez le montant vide pour retirer le plafond.</p><p class="form-error" data-form-error role="alert"></p>
+    <div class="dialog-actions"><button type="submit" class="button button-primary">Enregistrer</button><button type="button" class="button button-quiet" data-action="close-dialog">Annuler</button></div>
+  </form>`);
+  $("input", dialogContent).focus();
 }
 
-function persist() {
-  if (sharedMode) return;
-  storage.set(STORAGE_KEY, JSON.stringify(state.gifts));
+async function saveBudget(form) {
+  const cap = moneyFromForm(new FormData(form), "cap", "Le plafond");
+  const { occasion: id, person } = form.dataset;
+  if (!await commit(draft => {
+    const occasion = localOccasion(draft, id);
+    if (!occasion || occasion.archived || !occasion.people.includes(person)) return false;
+    occasion.budgets = occasion.budgets.filter(entry => fold(entry.person) !== fold(person));
+    if (cap !== null) occasion.budgets.push({ person, cents: cap });
+  })) throw new Error("Cette occasion a changé.");
+  closeDialog();
+  toast("Budget mis à jour.");
 }
 
-function persistMeta() {
-  if (sharedMode) return;
-  storage.set(
-    STORAGE_META_KEY,
-    JSON.stringify({
-      schemaVersion: SCHEMA_VERSION,
-      recipients: state.recipients,
-      locations: state.locations,
-    })
-  );
+function showMenu() {
+  const occasion = localOccasion();
+  showDialog("Options du carnet", `<div class="menu-list">
+    <button type="button" data-action="occasions">${icon("calendar")}Changer d’occasion</button>
+    ${occasion.gifts.length ? `<button type="button" data-action="share">${icon("share")}Partager des cadeaux</button>` : ""}
+    ${occasion.room ? `<button type="button" data-action="manage-room">${icon("users")}Gérer les réservations</button>` : ""}
+    ${occasion.archived ? "" : `<button type="button" data-action="edit-occasion">${icon("settings")}Paramètres de cette occasion</button>`}
+    <button type="button" data-action="export">${icon("archive")}Exporter une sauvegarde</button>
+    <button type="button" data-action="import">${icon("link")}Importer une sauvegarde ou un CSV</button>
+  </div>`);
 }
 
-function deriveListsFromGifts() {
-  const rec = new Set();
-  const loc = new Set();
-  state.gifts.forEach((gift) => {
-    if (gift.recipient) rec.add(gift.recipient);
-    if (gift.location) loc.add(gift.location);
-  });
-  state.recipients = Array.from(rec);
-  state.locations = Array.from(loc);
+function showOccasions() {
+  const tile = occasion => `<li><button type="button" class="occasion-tile" data-action="select-occasion" data-id="${html(occasion.id)}" ${state.activeId === occasion.id ? 'aria-current="true"' : ""}>
+    ${icon(occasion.archived ? "archive" : "calendar")}
+    <span><strong>${html(occasion.title)}</strong><small>${occasion.gifts.length} ${occasion.gifts.length === 1 ? "cadeau" : "cadeaux"}${occasion.date ? ` · ${formatDate(occasion.date)}` : ""}</small></span>
+    ${state.activeId === occasion.id ? icon("check") : ""}
+  </button></li>`;
+  const present = state.occasions.filter(occasion => !occasion.archived);
+  const archives = state.occasions.filter(occasion => occasion.archived);
+  showDialog("Mes occasions", `
+    <div class="dialog-actions first-actions"><button type="button" class="button button-primary" data-action="new-occasion">${icon("plus")}Nouvelle occasion</button></div>
+    ${present.length ? `<ul class="plain-list occasion-list">${present.map(tile).join("")}</ul>` : "<p>Vous n’avez aucune occasion active.</p>"}
+    ${archives.length ? `<h3 class="dialog-subtitle">Archives</h3><ul class="plain-list occasion-list">${archives.map(tile).join("")}</ul>` : ""}`);
 }
 
-function ensureListsContainGifts() {
-  let updated = false;
-  state.gifts.forEach((gift) => {
-    if (gift.recipient && !state.recipients.includes(gift.recipient)) {
-      state.recipients.push(gift.recipient);
-      updated = true;
-    }
-    if (gift.location && !state.locations.includes(gift.location)) {
-      state.locations.push(gift.location);
-      updated = true;
-    }
-  });
-  if (updated) persistMeta();
+function openOccasionForm(editing) {
+  const occasion = localOccasion();
+  const year = new Date().getFullYear() + Number(today().slice(5) > "12-25");
+  const source = editing ? occasion : { title: "", theme: "noel", date: "" };
+  showDialog(editing ? "Paramètres de l’occasion" : "Nouvelle occasion", `<form id="occasion-form" data-id="${html(editing ? occasion.id : "")}" data-copy="${html(occasion.id)}">
+    <label class="field">Nom de l’occasion<input name="title" required maxlength="80" placeholder="Ex. Noël ${year}" value="${html(source.title)}" autofocus></label>
+    <div class="fields-grid"><label class="field">Date (facultative)<input type="date" name="date" value="${html(source.date)}"></label>
+    <label class="field">Thème<select name="theme">${optionsMarkup(Object.entries(THEMES), source.theme)}</select></label></div>
+    ${!editing && occasion.people.length ? '<label class="checkbox-field"><input type="checkbox" name="copyPeople">Reprendre les destinataires de l’occasion actuelle</label>' : ""}
+    <p class="form-error" data-form-error role="alert"></p>
+    <div class="dialog-actions"><button type="submit" class="button button-primary">${editing ? "Enregistrer" : "Créer l’occasion"}</button>
+    ${editing ? `<button type="button" class="button button-outline" data-action="archive-occasion">${icon("archive")}Archiver</button>` : '<button type="button" class="button button-quiet" data-action="occasions">Annuler</button>'}</div>
+  </form>`);
 }
 
-function getSeedData() {
-  const now = new Date().toISOString();
-  return [
-    {
-      id: createId(),
-      recipient: "Pauline",
-      location: "Famille",
-      giftName: "Echarpe en laine",
-      price: 39.9,
-      purchaseStatus: "to_buy",
-      deliveryStatus: "none",
-      wrapStatus: "not_wrapped",
-      link: "",
-      notes: "Couleur vert sapin",
-      createdAt: now,
-      updatedAt: now,
-    },
-    {
-      id: createId(),
-      recipient: "Lucas",
-      location: "Amis",
-      giftName: "Casque audio",
-      price: 89.0,
-      purchaseStatus: "bought",
-      deliveryStatus: "transit",
-      wrapStatus: "not_wrapped",
-      link: "",
-      notes: "Check réduction vendredi",
-      createdAt: now,
-      updatedAt: now,
-    },
-    {
-      id: createId(),
-      recipient: "Parents",
-      location: "Famille",
-      giftName: "Weekend détente",
-      price: 210.0,
-      purchaseStatus: "bought",
-      deliveryStatus: "delivered",
-      wrapStatus: "wrapped",
-      link: "",
-      notes: "",
-      createdAt: now,
-      updatedAt: now,
-    },
-  ];
-}
-
-async function handleSubmit(event) {
-  event.preventDefault();
-  if (sharedMode) return;
-
-  const parsedPrice = parseFloat(form.price.value);
-  const payload = {
-    recipient: form.recipient.value.trim(),
-    location: form.location.value.trim(),
-    giftName: form.giftName.value.trim(),
-    price: Number.isFinite(parsedPrice) && parsedPrice > 0 ? round(parsedPrice) : 0,
-    purchaseStatus: form.purchaseStatus.value,
-    deliveryStatus: form.deliveryStatus.value,
-    wrapStatus: form.wrapStatus.value,
-    link: form.link.value.trim(),
-    notes: form.notes.value.trim(),
-    updatedAt: new Date().toISOString(),
-  };
-
-  if (!payload.recipient || !payload.location || !payload.giftName) {
-    showMessage("Complète les champs obligatoires.");
-    return;
-  }
-
-  // Anti-doublon : prévient si un cadeau identique existe déjà (même
-  // personne, même lieu, même intitulé) lors d'une création.
-  if (!state.editingId) {
-    const key = giftKey(payload);
-    if (state.gifts.some((gift) => giftKey(gift) === key)) {
-      const confirmed = await openConfirmDialog(
-        "Un cadeau identique existe déjà pour cette personne. L'ajouter quand même ?",
-        "Ajouter quand même"
-      );
-      if (!confirmed) return;
-    }
-  }
-
-  syncListsWithGift(payload);
-
-  if (state.editingId) {
-    const index = state.gifts.findIndex((gift) => gift.id === state.editingId);
-    if (index !== -1) {
-      state.gifts[index] = { ...state.gifts[index], ...payload };
-      showMessage("Cadeau mis à jour.");
-    }
-  } else {
-    state.gifts.unshift({
-      ...payload,
-      id: createId(),
-      createdAt: new Date().toISOString(),
-    });
-    showMessage("Cadeau ajouté !");
-  }
-
-  persist();
-  renderFilters();
-  renderManagedLists();
-  renderGiftList();
-  renderDashboard();
-  resetForm();
-  switchPanel("listPanel");
-}
-
-function resetForm() {
-  state.editingId = null;
-  form.reset();
-  form.purchaseStatus.value = "to_buy";
-  form.deliveryStatus.value = "none";
-  form.wrapStatus.value = "not_wrapped";
-  document.getElementById("submitBtn").textContent = "Enregistrer";
-}
-
-function renderFilters() {
-  const recipients = getRecipientsSet();
-  const locations = getLocationsSet();
-
-  populateSelect(filterRecipient, recipients);
-  populateSelect(filterLocation, locations);
-}
-
-function populateSelect(select, items) {
-  const currentValue = select.value;
-  select.innerHTML = "<option value=\"\">Tous</option>";
-
-  Array.from(items)
-    .sort()
-    .forEach((item) => {
-      const option = document.createElement("option");
-      option.value = item;
-      option.textContent = item;
-      select.appendChild(option);
-    });
-
-  select.value = currentValue;
-}
-
-
-function applyFilters(list) {
-  const query = (searchInput?.value || "").trim().toLowerCase();
-  return list.filter((gift) => {
-    const matchRecipient = filterRecipient.value ? gift.recipient === filterRecipient.value : true;
-    const matchLocation = filterLocation.value ? gift.location === filterLocation.value : true;
-    const matchPurchase = filterPurchase.value ? gift.purchaseStatus === filterPurchase.value : true;
-    const matchDelivery = filterDelivery.value ? gift.deliveryStatus === filterDelivery.value : true;
-    const matchWrap = filterWrap.value ? gift.wrapStatus === filterWrap.value : true;
-    const matchQuery = query
-      ? [gift.giftName, gift.recipient, gift.location, gift.notes]
-          .some((field) => (field || "").toLowerCase().includes(query))
-      : true;
-
-    return matchRecipient && matchLocation && matchPurchase && matchDelivery && matchWrap && matchQuery;
-  });
-}
-
-function sortGiftList(list) {
-  const sortBy = sortGifts?.value || "";
-  if (!sortBy) return list;
-
-  const copy = [...list];
-
-  if (sortBy === "progress_desc") {
-    const progressMap = new Map(copy.map((g) => [g.id, computeGiftProgress(g)]));
-    copy.sort((a, b) => {
-      const pa = progressMap.get(a.id) || 0;
-      const pb = progressMap.get(b.id) || 0;
-      if (pa !== pb) return pa - pb;
-      return (a.recipient || "").localeCompare(b.recipient || "", "fr", { sensitivity: "base" });
-    });
-  } else if (sortBy === "name_asc") {
-    copy.sort((a, b) => (a.recipient || "").localeCompare(b.recipient || "", "fr", { sensitivity: "base" }));
-  } else if (sortBy === "location_asc") {
-    copy.sort((a, b) => {
-      const locCmp = (a.location || "").localeCompare(b.location || "", "fr", { sensitivity: "base" });
-      if (locCmp !== 0) return locCmp;
-      return (a.recipient || "").localeCompare(b.recipient || "", "fr", { sensitivity: "base" });
-    });
-  }
-
-  return copy;
-}
-
-function groupGifts(list, sortBy) {
-  if (sortBy === "name_asc") {
-    return groupByKey(list, "recipient", "Sans nom");
-  }
-  if (sortBy === "location_asc") {
-    return groupByKey(list, "location", "Sans lieu");
-  }
-  return null;
-}
-
-function groupByKey(list, key, fallbackLabel) {
-  const groups = new Map();
-  list.forEach((gift) => {
-    const label = (gift[key] || fallbackLabel || "").trim();
-    if (!groups.has(label)) {
-      groups.set(label, []);
-    }
-    groups.get(label).push(gift);
-  });
-
-  const sortedLabels = Array.from(groups.keys()).sort((a, b) => a.localeCompare(b, "fr", { sensitivity: "base" }));
-  return sortedLabels.map((label) => ({ label, items: groups.get(label) || [] }));
-}
-
-function renderManagedLists() {
-  const recipientsSet = getRecipientsSet();
-  const locationsSet = getLocationsSet();
-  populateFormSelect(recipientSelect, recipientsSet, "-- Sélectionner un nom --");
-  populateFormSelect(locationSelect, locationsSet, "-- Sélectionner un lieu --");
-  renderTagList(recipientTagList, state.recipients, "recipients");
-  renderTagList(locationTagList, state.locations, "locations");
-}
-
-function populateFormSelect(select, items, placeholder) {
-  if (!select) return;
-  const currentValue = select.value;
-  select.innerHTML = "";
-
-  const defaultOption = document.createElement("option");
-  defaultOption.value = "";
-  defaultOption.textContent = placeholder;
-  select.appendChild(defaultOption);
-
-  Array.from(items)
-    .sort((a, b) => a.localeCompare(b, "fr", { sensitivity: "base" }))
-    .forEach((item) => {
-      const option = document.createElement("option");
-      option.value = item;
-      option.textContent = item;
-      select.appendChild(option);
-    });
-
-  if (currentValue && Array.from(items).includes(currentValue)) {
-    select.value = currentValue;
-  }
-}
-
-function renderTagList(container, items, type) {
-  if (!container) return;
-  container.innerHTML = "";
-  if (!items.length) {
-    const empty = document.createElement("p");
-    empty.className = "muted";
-    empty.textContent = "Aucune entrée pour l'instant.";
-    container.appendChild(empty);
-    return;
-  }
-  items
-    .slice()
-    .sort((a, b) => a.localeCompare(b))
-    .forEach((item) => {
-      const tag = document.createElement("div");
-      tag.className = "tag";
-      tag.textContent = item;
-      const removeBtn = document.createElement("button");
-      removeBtn.type = "button";
-      removeBtn.className = "tag-remove";
-      removeBtn.textContent = "×";
-      removeBtn.dataset.type = type;
-      removeBtn.dataset.value = item;
-      tag.appendChild(removeBtn);
-      container.appendChild(tag);
-    });
-}
-
-function addListItem(type, value) {
-  const trimmed = value.trim();
-  if (!trimmed) {
-    showMessage("Entrez un nom non vide.");
-    return;
-  }
-  const listRef = type === "recipients" ? "recipients" : "locations";
-  const list = state[listRef];
-  const exists = list.some((item) => item.toLowerCase() === trimmed.toLowerCase());
-  if (exists) {
-    showMessage("Déjà présent dans la liste.");
-    return;
-  }
-  list.push(trimmed);
-  persistMeta();
-  renderFilters();
-  renderManagedLists();
-  showMessage(type === "recipients" ? "Destinataire ajouté." : "Lieu ajouté.");
-}
-
-function removeListItem(type, value) {
-  const listRef = type === "recipients" ? "recipients" : "locations";
-  const label = type === "recipients" ? "Destinataire supprimé." : "Lieu supprimé.";
-  state[listRef] = state[listRef].filter((item) => item !== value);
-  persistMeta();
-  renderFilters();
-  renderManagedLists();
-  showMessage(label);
-}
-
-function handleTagRemove(event) {
-  const btn = event.target.closest(".tag-remove");
-  if (!btn || !btn.dataset.type || !btn.dataset.value) return;
-  removeListItem(btn.dataset.type, btn.dataset.value);
-}
-
-function getRecipientsSet() {
-  const recipients = new Set(state.recipients);
-  state.gifts.forEach((gift) => gift.recipient && recipients.add(gift.recipient));
-  return recipients;
-}
-
-function getLocationsSet() {
-  const locations = new Set(state.locations);
-  state.gifts.forEach((gift) => gift.location && locations.add(gift.location));
-  return locations;
-}
-
-function renderGiftList() {
-  const filtered = applyFilters(state.gifts);
-  const list = sortGiftList(filtered);
-  const sortBy = sortGifts?.value || "";
-  const grouped = groupGifts(list, sortBy);
-  renderListProgress(computeStats(state.gifts));
-  giftListEl.innerHTML = "";
-
-  if (list.length === 0) {
-    giftListEl.classList.remove("grouped");
-    const hasGifts = state.gifts.length > 0;
-    const empty = document.createElement("div");
-    empty.className = "card empty-state";
-    if (hasGifts) {
-      empty.innerHTML = `
-        <p class="empty-emoji" aria-hidden="true">🔍</p>
-        <p class="label">Aucun cadeau ne correspond.</p>
-        <p class="muted">Aucun résultat pour ces filtres ou cette recherche.</p>
-        <button class="ghost-btn" id="emptyClear">Réinitialiser les filtres</button>
-      `;
-      giftListEl.appendChild(empty);
-      document.getElementById("emptyClear").addEventListener("click", () => {
-        document.getElementById("clearFiltersBtn").click();
-      });
+async function saveOccasion(form) {
+  const fields = new FormData(form);
+  const title = text(fields.get("title"), 80);
+  if (!title) throw new Error("Donnez un nom à cette occasion.");
+  const date = isoDate(fields.get("date"));
+  const theme = fields.get("theme");
+  const { id, copy } = form.dataset;
+  const created = await commit(draft => {
+    if (id) {
+      const current = localOccasion(draft, id);
+      if (!current || current.archived) return false;
+      Object.assign(current, { title, date, theme });
     } else {
-      empty.innerHTML = `
-        <p class="empty-emoji" aria-hidden="true">🎁</p>
-        <p class="label">Votre liste est vide.</p>
-        <p class="muted">Ajoutez votre premier cadeau ou importez une sauvegarde.</p>
-        <button class="primary-btn" id="emptyCreate">+ Ajouter un cadeau</button>
-      `;
-      giftListEl.appendChild(empty);
-      document.getElementById("emptyCreate").addEventListener("click", () => switchPanel("formPanel"));
-    }
-    return;
-  }
-
-  if (grouped) {
-    giftListEl.classList.add("grouped");
-    grouped.forEach((group) => {
-      const wrapper = document.createElement("div");
-      wrapper.className = "gift-group";
-      wrapper.innerHTML = `
-        <div class="gift-group-header">
-          <h3>${escapeHtml(group.label) || "—"}</h3>
-          <span class="chip subtle">${group.items.length} cadeau${group.items.length > 1 ? "x" : ""}</span>
-        </div>
-      `;
-      const grid = document.createElement("div");
-      grid.className = "gift-group-grid";
-      group.items.forEach((gift) => {
-        grid.appendChild(buildGiftCardElement(gift));
-      });
-      wrapper.appendChild(grid);
-      giftListEl.appendChild(wrapper);
-    });
-  } else {
-    giftListEl.classList.remove("grouped");
-    list.forEach((gift) => {
-      giftListEl.appendChild(buildGiftCardElement(gift));
-    });
-  }
-
-  giftListEl.querySelectorAll("button[data-action]").forEach((btn) => {
-    btn.addEventListener("click", (event) => {
-      const id = event.currentTarget.dataset.id;
-      const action = event.currentTarget.dataset.action;
-      if (action === "edit") {
-        populateForm(id);
-        switchPanel("formPanel");
-      } else if (action === "duplicate") {
-        duplicateGift(id);
-        switchPanel("formPanel");
-      } else {
-        openConfirmDialog("Supprimer ce cadeau ?").then((confirmed) => {
-          if (confirmed) {
-            deleteGift(id);
-          }
-        });
-      }
-    });
-  });
-}
-
-function buildGiftCardElement(gift) {
-  const card = document.createElement("div");
-  const progress = computeGiftProgress(gift);
-  const isComplete = progress === 100;
-  card.className = `card gift-card${isComplete ? " completed" : ""}`;
-
-  const price = gift.price ? formatCurrency(gift.price) : "-";
-  const badges = [
-    buildBadge("purchase", gift.purchaseStatus, gift.id),
-    buildBadge("delivery", gift.deliveryStatus, gift.id),
-    buildBadge("wrap", gift.wrapStatus, gift.id),
-  ].join("");
-
-  const safeLink = sanitizeUrl(gift.link);
-  const linkBlock = safeLink
-    ? `<a class="gift-link" href="${escapeHtml(safeLink)}" target="_blank" rel="noopener noreferrer">🔗 Voir le lien</a>`
-    : "";
-
-  const notesBlock = gift.notes
-    ? `<p class="gift-notes">${escapeHtml(gift.notes)}</p>`
-    : "";
-
-  const safeId = escapeHtml(gift.id);
-
-  card.innerHTML = `
-    <div class="header">
-      <div>
-        <div class="title">${escapeHtml(gift.giftName)}</div>
-        <div class="meta">
-          <span>${escapeHtml(gift.recipient)}</span>
-          <span>•</span>
-          <span>${escapeHtml(gift.location)}</span>
-          <span>•</span>
-          <strong>${escapeHtml(price)}</strong>
-        </div>
-      </div>
-      <div class="gift-actions">
-        <button class="ghost-btn icon-btn" data-action="edit" data-id="${safeId}" aria-label="Modifier « ${escapeHtml(gift.giftName)} »" title="Modifier">
-          <span class="btn-icon" aria-hidden="true">&#9998;</span>
-        </button>
-        <button class="ghost-btn icon-btn" data-action="duplicate" data-id="${safeId}" aria-label="Dupliquer « ${escapeHtml(gift.giftName)} »" title="Dupliquer">
-          <span class="btn-icon" aria-hidden="true">&#10697;</span>
-        </button>
-        <button class="ghost-btn icon-btn" data-action="delete" data-id="${safeId}" aria-label="Supprimer « ${escapeHtml(gift.giftName)} »" title="Supprimer">
-          <span class="btn-icon" aria-hidden="true">&#128465;</span>
-        </button>
-      </div>
-    </div>
-    <div class="badges">${badges}</div>
-    <div class="gift-progress" aria-label="Avancement : ${progress}%">
-      <div class="gift-progress-bar">
-        <div class="gift-progress-fill${isComplete ? " complete" : ""}" style="width:${progress}%;"></div>
-      </div>
-      <span class="gift-progress-value">${progress}%</span>
-    </div>
-    ${notesBlock}
-    ${linkBlock}
-  `;
-
-  return card;
-}
-
-function buildBadge(type, value, giftId) {
-  const label = statusLabels[type]?.[value] || value;
-  const tone = statusTone[type]?.[value] || "";
-  if (sharedMode) {
-    // Lecture seule : badge informatif, non focusable, non cliquable.
-    return `<span class="badge ${tone || ""}" aria-label="${statusFieldLabels[type] || "Statut"}: ${label}">${label}</span>`;
-  }
-  const ariaLabel = `${statusFieldLabels[type] || "Statut"}: ${label}. Cliquer pour changer`;
-  return `<span class="badge ${tone || ""} status-badge" role="button" tabindex="0" data-type="${type}" data-id="${giftId}" data-value="${value}" aria-label="${ariaLabel}">${label}</span>`;
-}
-
-/** Ajoute une option manquante à un select (ex: nom retiré des listes maîtres). */
-function ensureSelectOption(select, value) {
-  if (!select || !value) return;
-  const exists = Array.from(select.options).some((opt) => opt.value === value);
-  if (!exists) {
-    const option = document.createElement("option");
-    option.value = value;
-    option.textContent = value;
-    select.appendChild(option);
-  }
-}
-
-function populateForm(id) {
-  const gift = state.gifts.find((item) => item.id === id);
-  if (!gift) return;
-
-  state.editingId = id;
-  ensureSelectOption(recipientSelect, gift.recipient);
-  ensureSelectOption(locationSelect, gift.location);
-  form.recipient.value = gift.recipient;
-  form.location.value = gift.location;
-  form.giftName.value = gift.giftName;
-  form.price.value = gift.price || "";
-  form.purchaseStatus.value = gift.purchaseStatus;
-  form.deliveryStatus.value = gift.deliveryStatus;
-  form.wrapStatus.value = gift.wrapStatus;
-  form.link.value = gift.link || "";
-  form.notes.value = gift.notes || "";
-  document.getElementById("submitBtn").textContent = "Mettre à jour";
-}
-
-/** Pré-remplit le formulaire à partir d'un cadeau existant, en mode création. */
-function duplicateGift(id) {
-  populateForm(id);
-  state.editingId = null;
-  // Statuts remis à zéro : le nouveau cadeau repart de « à acheter ».
-  form.purchaseStatus.value = "to_buy";
-  form.deliveryStatus.value = "none";
-  form.wrapStatus.value = "not_wrapped";
-  document.getElementById("submitBtn").textContent = "Enregistrer";
-  showMessage("Copie prête : ajustez puis enregistrez.");
-}
-
-function deleteGift(id) {
-  if (sharedMode) return;
-  const index = state.gifts.findIndex((gift) => gift.id === id);
-  if (index === -1) return;
-  const [removed] = state.gifts.splice(index, 1);
-  persist();
-  renderFilters();
-  renderManagedLists();
-  renderGiftList();
-  renderDashboard();
-  showMessage("Cadeau supprimé.", {
-    label: "Annuler",
-    onClick: () => {
-      if (sharedMode) return; // l'état a changé de contexte entre-temps
-      const at = Math.min(index, state.gifts.length);
-      state.gifts.splice(at, 0, removed);
-      syncListsWithGift(removed);
-      persist();
-      renderFilters();
-      renderManagedLists();
-      renderGiftList();
-      renderDashboard();
-      showMessage("Suppression annulée.");
-    },
-  });
-}
-
-function renderDashboard() {
-  const stats = computeStats(state.gifts);
-
-  document.getElementById("plannedTotal").textContent = formatCurrency(stats.totalPlanned);
-  document.getElementById("spentTotal").textContent = formatCurrency(stats.totalSpent);
-  document.getElementById("differenceTotal").textContent = formatCurrency(stats.difference);
-
-  document.getElementById("purchasePercent").textContent = formatPercent(stats.purchasePct);
-  document.getElementById("deliveryPercent").textContent = formatPercent(stats.deliveryPct);
-  document.getElementById("wrapPercent").textContent = formatPercent(stats.wrapPct);
-
-  document.getElementById("overallPercent").textContent = formatPercent(stats.overallPct);
-  document.getElementById("progressFill").style.width = `${stats.overallPct}%`;
-  renderListProgress(stats);
-
-  if (typeof renderCharts === "function") {
-    renderCharts(stats);
-  }
-}
-
-function computeStats(list) {
-  const totalPlanned = list.reduce((sum, gift) => sum + (Number.isFinite(gift.price) ? gift.price : 0), 0);
-  const purchased = list.filter((gift) => gift.purchaseStatus === "bought");
-  const delivered = list.filter((gift) => gift.deliveryStatus === "delivered");
-  const noDeliveryNeeded = list.filter((gift) => gift.deliveryStatus === "na");
-  const wrapped = list.filter((gift) => gift.wrapStatus === "wrapped");
-
-  const totalSpent = purchased.reduce((sum, gift) => sum + (Number.isFinite(gift.price) ? gift.price : 0), 0);
-
-  const totalCount = list.length;
-  const deliveryDenominator = totalCount - noDeliveryNeeded.length;
-  const purchasePct = totalCount ? Math.round((purchased.length / totalCount) * 100) : 0;
-  const deliveryPct = deliveryDenominator > 0 ? Math.round((delivered.length / deliveryDenominator) * 100) : 0;
-  const wrapPct = totalCount ? Math.round((wrapped.length / totalCount) * 100) : 0;
-
-  const costPerRecipient = list.reduce((acc, gift) => {
-    if (!gift.recipient) return acc;
-    acc[gift.recipient] = (acc[gift.recipient] || 0) + (Number.isFinite(gift.price) ? gift.price : 0);
-    return acc;
-  }, {});
-
-  const recipientLocationCounts = list.reduce((acc, gift) => {
-    if (!gift.recipient || !gift.location) return acc;
-    if (!acc[gift.recipient]) acc[gift.recipient] = {};
-    acc[gift.recipient][gift.location] = (acc[gift.recipient][gift.location] || 0) + 1;
-    return acc;
-  }, {});
-
-  // Si aucune livraison n'est requise (tous "Aucun besoin"), exclure ce critère du calcul global
-  const overallPct = totalCount
-    ? deliveryDenominator > 0
-      ? Math.round((purchasePct + deliveryPct + wrapPct) / 3)
-      : Math.round((purchasePct + wrapPct) / 2)
-    : 0;
-
-  return {
-    totalPlanned: round(totalPlanned),
-    totalSpent: round(totalSpent),
-    difference: round(totalPlanned - totalSpent),
-    purchasePct,
-    deliveryPct,
-    wrapPct,
-    overallPct,
-    purchasedCount: purchased.length,
-    totalCount,
-    costPerRecipient,
-    recipientLocationCounts,
-  };
-}
-
-// Expose getCurrentStats for theme updates
-window.getCurrentStats = function () {
-  return computeStats(state.gifts);
-};
-
-function renderListProgress(stats) {
-  const percentEl = document.getElementById("listOverallPercent");
-  const fillEl = document.getElementById("listProgressFill");
-  const detailEl = document.getElementById("listProgressDetail");
-  if (!percentEl || !fillEl || !stats) return;
-  percentEl.textContent = formatPercent(stats.overallPct);
-  fillEl.style.width = `${stats.overallPct}%`;
-  if (detailEl) {
-    detailEl.textContent = `Achats ${formatPercent(stats.purchasePct)}, Livraisons ${formatPercent(stats.deliveryPct)}, Emballages ${formatPercent(stats.wrapPct)}.`;
-  }
-}
-
-function computeGiftProgress(gift) {
-  let total = 0;
-
-  if (gift.purchaseStatus === "bought") total += 60;
-
-  if (gift.deliveryStatus === "transit") {
-    total += 15;
-  } else if (gift.deliveryStatus === "delivered" || gift.deliveryStatus === "na") {
-    total += 30;
-  }
-
-  if (gift.wrapStatus === "wrapped") total += 10;
-
-  return Math.min(100, Math.max(0, total));
-}
-
-function handleBadgeClick(event) {
-  const badge = event.target.closest(".status-badge");
-  if (!badge) return;
-  cycleBadgeStatus(badge);
-}
-
-function handleBadgeKeydown(event) {
-  if (event.key !== "Enter" && event.key !== " ") return;
-  const badge = event.target.closest(".status-badge");
-  if (!badge) return;
-  event.preventDefault();
-  cycleBadgeStatus(badge);
-}
-
-function cycleBadgeStatus(badge) {
-  if (sharedMode) return;
-  const { type, id, value } = badge.dataset;
-  if (!type || !id) return;
-
-  const options = Object.keys(statusLabels[type] || {});
-  if (!options.length) return;
-
-  const currentIndex = options.indexOf(value);
-  const nextValue = options[(currentIndex + 1) % options.length];
-  updateGiftStatus(id, type, nextValue);
-}
-
-function openConfirmDialog(message, okLabel = "Supprimer") {
-  if (!confirmDialog || !confirmMessage) {
-    return Promise.resolve(false);
-  }
-
-  lastFocusedElement = document.activeElement;
-  confirmMessage.textContent = message;
-  if (confirmOk) confirmOk.textContent = okLabel;
-  confirmDialog.classList.add("show");
-  confirmOk?.focus();
-
-  return new Promise((resolve) => {
-    confirmResolver = resolve;
-  });
-}
-
-function resolveConfirm(result) {
-  if (!confirmDialog || !confirmResolver) return;
-  confirmDialog.classList.remove("show");
-  const resolve = confirmResolver;
-  confirmResolver = null;
-  restoreFocus();
-  resolve(result);
-}
-
-/** Renvoie la modale actuellement ouverte, le cas échéant. */
-function getOpenModal() {
-  if (confirmDialog?.classList.contains("show")) return confirmDialog;
-  if (themeDialog?.classList.contains("show")) return themeDialog;
-  if (shareDialog?.classList.contains("show")) return shareDialog;
-  return null;
-}
-
-/** Rend le focus à l'élément qui a ouvert la modale (s'il existe encore). */
-function restoreFocus() {
-  if (lastFocusedElement && document.contains(lastFocusedElement) && typeof lastFocusedElement.focus === "function") {
-    lastFocusedElement.focus();
-  }
-  lastFocusedElement = null;
-}
-
-/** Piège le focus (Tab / Shift+Tab) à l'intérieur de la modale ouverte. */
-function handleModalFocusTrap(event) {
-  if (event.key !== "Tab") return;
-  const modal = getOpenModal();
-  if (!modal) return;
-  const focusables = Array.from(
-    modal.querySelectorAll('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])')
-  ).filter((el) => !el.disabled && el.offsetParent !== null);
-  if (!focusables.length) return;
-  const first = focusables[0];
-  const last = focusables[focusables.length - 1];
-  if (event.shiftKey && document.activeElement === first) {
-    event.preventDefault();
-    last.focus();
-  } else if (!event.shiftKey && document.activeElement === last) {
-    event.preventDefault();
-    first.focus();
-  }
-}
-
-// Theme Dialog Functions
-function renderThemeGrid() {
-  if (!themeGrid) return;
-  themeGrid.innerHTML = "";
-
-  ThemeManager.listThemes().forEach((theme) => {
-    const card = document.createElement("button");
-    card.type = "button";
-    card.className = `theme-card${theme.id === ThemeManager.currentThemeId ? " active" : ""}`;
-    card.dataset.themeId = theme.id;
-    card.innerHTML = `
-      <span class="theme-card-emoji">${theme.emoji}</span>
-      <span class="theme-card-name">${theme.label}</span>
-      <div class="theme-swatches">
-        <span class="theme-swatch" style="background:${theme.palette.primary}"></span>
-        <span class="theme-swatch" style="background:${theme.palette.accent}"></span>
-        <span class="theme-swatch" style="background:${theme.palette.secondary}"></span>
-      </div>
-    `;
-    themeGrid.appendChild(card);
-  });
-}
-
-function openThemeDialog() {
-  lastFocusedElement = document.activeElement;
-  renderThemeGrid();
-  themeDialog?.classList.add("show");
-  (themeGrid?.querySelector(".theme-card.active") || themeGrid?.querySelector(".theme-card"))?.focus();
-}
-
-function closeThemeDialog() {
-  if (!themeDialog?.classList.contains("show")) return;
-  themeDialog.classList.remove("show");
-  restoreFocus();
-}
-
-// ---------------------------------------------------------------------------
-// Partage
-// ---------------------------------------------------------------------------
-
-function openShareDialog() {
-  if (!state.gifts.length) {
-    showMessage("Aucun cadeau à partager.");
-    return;
-  }
-  lastFocusedElement = document.activeElement;
-  shareDialog?.classList.add("show");
-  shareLinkBtn?.focus();
-}
-
-function closeShareDialog() {
-  if (!shareDialog?.classList.contains("show")) return;
-  shareDialog.classList.remove("show");
-  restoreFocus();
-}
-
-/** Encode des octets en base64url (sans caractères réservés d'URL). */
-function bytesToBase64Url(bytes) {
-  let binary = "";
-  const chunk = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunk) {
-    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
-  }
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
-
-function base64UrlToBytes(value) {
-  const b64 = value.replace(/-/g, "+").replace(/_/g, "/");
-  const padded = b64 + "===".slice((b64.length + 3) % 4);
-  const binary = atob(padded);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-  return bytes;
-}
-
-/**
- * Sérialise un texte pour le fragment d'URL. Compresse en deflate quand le
- * navigateur le permet (préfixe "1."), sinon base64 simple (préfixe "0.").
- */
-async function encodeSharePayload(text) {
-  const bytes = new TextEncoder().encode(text);
-  if (typeof CompressionStream === "function") {
-    try {
-      const stream = new Blob([bytes]).stream().pipeThrough(new CompressionStream("deflate-raw"));
-      const buffer = await new Response(stream).arrayBuffer();
-      return "1." + bytesToBase64Url(new Uint8Array(buffer));
-    } catch (e) {
-      /* repli non compressé ci-dessous */
-    }
-  }
-  return "0." + bytesToBase64Url(bytes);
-}
-
-async function decodeSharePayload(payload) {
-  const dot = payload.indexOf(".");
-  if (dot === -1) throw new Error("Format de lien inconnu");
-  const mode = payload.slice(0, dot);
-  const bytes = base64UrlToBytes(payload.slice(dot + 1));
-  if (mode === "1") {
-    if (typeof DecompressionStream !== "function") {
-      throw new Error("Navigateur trop ancien pour ce lien");
-    }
-    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
-    return await new Response(stream).text();
-  }
-  return new TextDecoder().decode(bytes);
-}
-
-/** Construit l'URL de partage (données compressées dans le fragment, jamais envoyées au serveur). */
-async function buildShareLink() {
-  const payload = {
-    v: SCHEMA_VERSION,
-    gifts: state.gifts,
-    recipients: state.recipients,
-    locations: state.locations,
-  };
-  const encoded = await encodeSharePayload(JSON.stringify(payload));
-  return `${location.origin}${location.pathname}${SHARE_HASH_PREFIX}${encoded}`;
-}
-
-/** Partage le lien interactif via l'API Web Share, sinon copie dans le presse-papier. */
-async function shareByLink() {
-  if (!state.gifts.length) {
-    showMessage("Aucun cadeau à partager.");
-    return;
-  }
-  let url;
-  try {
-    url = await buildShareLink();
-  } catch (e) {
-    console.error("Lien de partage impossible", e);
-    showMessage("Impossible de générer le lien sur cet appareil.");
-    return;
-  }
-  if (url.length > 30000) {
-    showMessage("Liste trop volumineuse pour un lien : utilisez l'export JSON.");
-    return;
-  }
-  try {
-    if (navigator.share) {
-      await navigator.share({ title: "Ma liste de cadeaux", url });
-      return;
-    }
-  } catch (e) {
-    if (e && e.name === "AbortError") return;
-  }
-  try {
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      await navigator.clipboard.writeText(url);
-      showMessage("Lien copié : envoyez-le à vos proches.");
-      return;
-    }
-  } catch (e) {
-    /* repli ci-dessous */
-  }
-  window.prompt("Copiez ce lien de partage :", url);
-}
-
-// ---------------------------------------------------------------------------
-// Mode « liste partagée » (consultation d'un lien reçu)
-// ---------------------------------------------------------------------------
-
-/** Vrai si l'URL courante porte un lien de partage (#s=…). */
-function hasIncomingShareLink() {
-  return (window.location.hash || "").startsWith(SHARE_HASH_PREFIX);
-}
-
-/** Détecte un lien de partage dans l'URL et bascule en consultation. */
-function maybeEnterSharedModeFromHash() {
-  const hash = window.location.hash || "";
-  if (!hash.startsWith(SHARE_HASH_PREFIX)) return;
-  const encoded = hash.slice(SHARE_HASH_PREFIX.length);
-  decodeSharePayload(encoded)
-    .then((text) => {
-      const parsed = JSON.parse(text);
-      const gifts = Array.isArray(parsed?.gifts) ? parsed.gifts.map(normalizeGift).filter(Boolean) : [];
-      if (!gifts.length) throw new Error("Liste vide");
-      enterSharedMode({
-        gifts,
-        recipients: Array.isArray(parsed.recipients) ? parsed.recipients.filter((v) => typeof v === "string" && v.trim()) : [],
-        locations: Array.isArray(parsed.locations) ? parsed.locations.filter((v) => typeof v === "string" && v.trim()) : [],
-      });
-    })
-    .catch((e) => {
-      console.error("Lien de partage illisible", e);
-      clearShareHash();
-      showMessage("Ce lien de partage est invalide ou incomplet.");
-    });
-}
-
-function clearShareHash() {
-  history.replaceState(null, "", window.location.pathname + window.location.search);
-}
-
-function enterSharedMode(shared) {
-  // Neutralise une éventuelle action « Annuler » en attente (sa closure
-  // référence l'ancien state) et remet le formulaire à zéro avant de
-  // remplacer l'état par la liste partagée.
-  hideSnackbar();
-  resetForm();
-  sharedMode = true;
-  state = {
-    gifts: shared.gifts,
-    editingId: null,
-    recipients: shared.recipients,
-    locations: shared.locations,
-  };
-  document.body.classList.add("shared-mode");
-  if (sharedBanner) sharedBanner.hidden = false;
-  switchPanel("listPanel");
-  renderFilters();
-  renderManagedLists();
-  renderGiftList();
-  renderDashboard();
-}
-
-/** Quitte la consultation et recharge les données personnelles du stockage. */
-function exitSharedMode() {
-  sharedMode = false;
-  document.body.classList.remove("shared-mode");
-  if (sharedBanner) sharedBanner.hidden = true;
-  clearShareHash();
-  state = { gifts: [], editingId: null, recipients: [], locations: [] };
-  loadData();
-  renderFilters();
-  renderManagedLists();
-  renderGiftList();
-  renderDashboard();
-}
-
-/** Fusionne la liste partagée dans la liste personnelle (sans doublon). */
-function importSharedList() {
-  if (!sharedMode) return;
-  const sharedGifts = state.gifts.slice();
-  const sharedRecipients = state.recipients.slice();
-  const sharedLocations = state.locations.slice();
-  exitSharedMode();
-  mergeMasterLists(sharedRecipients, "recipients");
-  mergeMasterLists(sharedLocations, "locations");
-  const result = importGiftsArray(sharedGifts);
-  if (!result.imported) {
-    // Aucun cadeau ajouté : importGiftsArray n'a rien re-rendu, mais des
-    // noms/lieux ont pu être fusionnés — on rafraîchit filtres et listes.
-    renderFilters();
-    renderManagedLists();
-    showMessage("Ces cadeaux sont déjà dans votre liste.");
-  } else {
-    showMessage(`${result.imported} cadeau·x ajouté·s à votre liste.`);
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Synchronisation multi-onglets
-// ---------------------------------------------------------------------------
-
-/** Recharge l'état depuis localStorage après une écriture d'un autre onglet. */
-function reloadStateFromStorage() {
-  try {
-    const parsed = JSON.parse(storage.get(STORAGE_KEY) || "[]");
-    if (Array.isArray(parsed)) {
-      state.gifts = parsed.map(normalizeGift).filter(Boolean);
-    }
-  } catch (e) {
-    console.error("Synchronisation des cadeaux impossible", e);
-  }
-  try {
-    const meta = JSON.parse(storage.get(STORAGE_META_KEY) || "{}");
-    state.recipients = Array.isArray(meta.recipients)
-      ? meta.recipients.filter((v) => typeof v === "string" && v.trim())
-      : state.recipients;
-    state.locations = Array.isArray(meta.locations)
-      ? meta.locations.filter((v) => typeof v === "string" && v.trim())
-      : state.locations;
-  } catch (e) {
-    console.error("Synchronisation des listes impossible", e);
-  }
-  // Une édition en cours dans cet onglet a priorité : on ne reconstruit pas
-  // les selects du formulaire (cela effacerait la saisie non enregistrée),
-  // sauf si le cadeau édité a disparu (supprimé depuis un autre onglet).
-  const editingStillExists = state.editingId && state.gifts.some((gift) => gift.id === state.editingId);
-  if (state.editingId && !editingStillExists) {
-    resetForm();
-  }
-  renderFilters();
-  if (!editingStillExists) {
-    renderManagedLists();
-  } else {
-    renderTagList(recipientTagList, state.recipients, "recipients");
-    renderTagList(locationTagList, state.locations, "locations");
-  }
-  renderGiftList();
-  renderDashboard();
-}
-
-/** Affiche le nombre de filtres actifs sur le bouton mobile « Filtres & tri ». */
-function updateFiltersToggleCount() {
-  if (!toggleFiltersBtn) return;
-  const active = [filterRecipient, filterLocation, filterPurchase, filterDelivery, filterWrap, sortGifts]
-    .filter((select) => select && select.value).length;
-  toggleFiltersBtn.textContent = active ? `Filtres & tri (${active})` : "Filtres & tri";
-}
-
-function updateGiftStatus(id, type, value) {
-  if (sharedMode) return;
-  const keyMap = {
-    purchase: "purchaseStatus",
-    delivery: "deliveryStatus",
-    wrap: "wrapStatus",
-  };
-
-  const key = keyMap[type];
-  if (!key) return;
-
-  const index = state.gifts.findIndex((gift) => gift.id === id);
-  if (index === -1) return;
-
-  state.gifts[index] = {
-    ...state.gifts[index],
-    [key]: value,
-    updatedAt: new Date().toISOString(),
-  };
-
-  persist();
-  renderGiftList();
-  renderDashboard();
-}
-
-function round(value) {
-  return Math.round((value + Number.EPSILON) * 100) / 100;
-}
-
-function formatCurrency(value) {
-  return new Intl.NumberFormat("fr-FR", {
-    style: "currency",
-    currency: "EUR",
-    minimumFractionDigits: 2,
-  }).format(value || 0);
-}
-
-function formatPercent(value) {
-  return `${Math.min(100, Math.max(0, Math.round(value)))}%`;
-}
-
-function createId() {
-  return typeof crypto !== "undefined" && crypto.randomUUID
-    ? crypto.randomUUID()
-    : `gift-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-}
-
-function switchPanel(targetId) {
-  panels.forEach((panel) => panel.classList.remove("active"));
-  tabs.forEach((tab) => {
-    tab.classList.remove("active");
-    tab.setAttribute("aria-selected", "false");
-  });
-
-  document.getElementById(targetId)?.classList.add("active");
-  const tab = Array.from(tabs).find((t) => t.dataset.target === targetId);
-  if (tab) {
-    tab.classList.add("active");
-    tab.setAttribute("aria-selected", "true");
-  }
-}
-
-function showMessage(text, action) {
-  if (!snackbar) return;
-  clearTimeout(snackbarTimer);
-  snackbar.innerHTML = "";
-
-  const msg = document.createElement("span");
-  msg.className = "snackbar-text";
-  msg.textContent = text;
-  snackbar.appendChild(msg);
-
-  const hasAction = action && action.label && typeof action.onClick === "function";
-  if (hasAction) {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "snackbar-action";
-    btn.textContent = action.label;
-    btn.addEventListener("click", () => {
-      hideSnackbar();
-      action.onClick();
-    });
-    snackbar.appendChild(btn);
-  }
-
-  snackbar.classList.add("show");
-  snackbarTimer = setTimeout(hideSnackbar, hasAction ? 6000 : 2400);
-}
-
-function hideSnackbar() {
-  clearTimeout(snackbarTimer);
-  snackbar?.classList.remove("show");
-}
-
-function registerServiceWorker() {
-  if (!("serviceWorker" in navigator)) return;
-  const protocol = window.location.protocol;
-  if (protocol !== "http:" && protocol !== "https:") {
-    console.warn("Service worker non disponible hors HTTP/HTTPS.");
-    return;
-  }
-  navigator.serviceWorker.register("service-worker.js").catch((err) => {
-    console.error("SW registration failed", err);
-  });
-}
-
-function syncListsWithGift(gift) {
-  let updated = false;
-  if (gift.recipient && !state.recipients.some((r) => r.toLowerCase() === gift.recipient.toLowerCase())) {
-    state.recipients.push(gift.recipient);
-    updated = true;
-  }
-  if (gift.location && !state.locations.some((l) => l.toLowerCase() === gift.location.toLowerCase())) {
-    state.locations.push(gift.location);
-    updated = true;
-  }
-  if (updated) {
-    persistMeta();
-  }
-}
-
-/** Clé de déduplication : même destinataire + lieu + cadeau (insensible à la casse). */
-function giftKey(gift) {
-  return `${gift.recipient}|${gift.location}|${gift.giftName}`.toLowerCase();
-}
-
-/**
- * Importe un tableau de cadeaux bruts (validés/normalisés). Déduplique par
- * défaut et n'écrase jamais les données existantes (fusion additive sûre).
- */
-function importGiftsArray(rawGifts, { dedupe = true } = {}) {
-  if (!Array.isArray(rawGifts)) return { imported: 0, skipped: 0 };
-  const existing = new Set(state.gifts.map(giftKey));
-  let imported = 0;
-  let skipped = 0;
-
-  rawGifts.forEach((raw) => {
-    const gift = normalizeGift(raw);
-    if (!gift) {
-      skipped += 1;
-      return;
-    }
-    if (dedupe && existing.has(giftKey(gift))) {
-      skipped += 1;
-      return;
-    }
-    existing.add(giftKey(gift));
-    gift.id = createId(); // évite toute collision d'id
-    state.gifts.unshift(gift);
-    syncListsWithGift(gift);
-    imported += 1;
-  });
-
-  if (imported) {
-    persist();
-    renderFilters();
-    renderManagedLists();
-    renderGiftList();
-    renderDashboard();
-  }
-  return { imported, skipped };
-}
-
-/** Import CSV/TSV (colonnes recipient,location,giftName,price,purchase,delivery,wrap). */
-function importGiftData(rawText) {
-  if (!rawText || typeof rawText !== "string") return { imported: 0, skipped: 0 };
-  const rows = rawText.trim().split(/\r?\n/);
-  if (rows.length <= 1) {
-    showMessage("Fichier vide ou sans données.");
-    return { imported: 0, skipped: 0 };
-  }
-
-  // Délimiteur déterminé une seule fois d'après l'en-tête : une valeur
-  // contenant un point-virgule ne doit pas faire basculer le découpage.
-  const delimiter = detectDelimiter(rows[0]);
-
-  const rawGifts = rows.slice(1).map((row) => {
-    if (!row.trim()) return null;
-    const cells = splitRow(row, delimiter);
-    // Les 3 premières colonnes sont requises ; les statuts sont optionnels.
-    if (cells.length < 3) return null;
-    const [recipient = "", location = "", giftName = "", priceRaw = "", purchaseRaw = "", deliveryRaw = "", wrapRaw = ""] = cells;
-    return {
-      recipient: recipient.trim(),
-      location: location.trim(),
-      giftName: giftName.trim(),
-      price: parsePrice(priceRaw),
-      purchaseStatus: normalizePurchase(purchaseRaw),
-      deliveryStatus: normalizeDelivery(deliveryRaw),
-      wrapStatus: normalizeWrap(wrapRaw),
-    };
-  }).filter(Boolean);
-
-  const result = importGiftsArray(rawGifts);
-  announceImport(result);
-  return result;
-}
-
-/** Import d'une sauvegarde JSON (format app ou tableau brut de cadeaux). */
-function importJsonData(rawText) {
-  let parsed;
-  try {
-    parsed = JSON.parse(rawText);
-  } catch (e) {
-    showMessage("Fichier JSON invalide.");
-    return { imported: 0, skipped: 0 };
-  }
-
-  const rawGifts = Array.isArray(parsed)
-    ? parsed
-    : parsed && typeof parsed === "object" && Array.isArray(parsed.gifts)
-    ? parsed.gifts
-    : null;
-
-  if (!rawGifts) {
-    showMessage("Aucun cadeau trouvé dans le fichier.");
-    return { imported: 0, skipped: 0 };
-  }
-
-  // Fusionner aussi les listes maîtres si présentes.
-  if (parsed && !Array.isArray(parsed)) {
-    mergeMasterLists(parsed.recipients, "recipients");
-    mergeMasterLists(parsed.locations, "locations");
-  }
-
-  const result = importGiftsArray(rawGifts);
-  announceImport(result);
-  return result;
-}
-
-function mergeMasterLists(items, type) {
-  if (!Array.isArray(items)) return;
-  const list = state[type];
-  items.forEach((value) => {
-    if (typeof value !== "string") return;
-    const trimmed = value.trim();
-    if (trimmed && !list.some((v) => v.toLowerCase() === trimmed.toLowerCase())) {
-      list.push(trimmed);
+      const people = fields.has("copyPeople") ? localOccasion(draft, copy)?.people : [];
+      const next = newOccasion({ title, date, theme, people });
+      draft.occasions.push(next);
+      draft.activeId = next.id;
     }
   });
-  persistMeta();
+  if (!created) throw new Error("Cette occasion a changé.");
+  if (!id) resetView();
+  closeDialog();
+  render();
+  toast(id ? "Occasion mise à jour." : "Nouvelle occasion créée.");
 }
 
-function announceImport({ imported, skipped }) {
-  if (!imported && !skipped) return;
-  if (!imported) {
-    showMessage(`Aucun nouveau cadeau (${skipped} ignoré·s).`);
-  } else {
-    showMessage(`${imported} cadeau·x importé·s${skipped ? `, ${skipped} ignoré·s` : ""}.`);
-  }
+async function selectOccasion(id) {
+  resetView();
+  await commit(draft => {
+    if (!localOccasion(draft, id)) return false;
+    draft.activeId = id;
+  });
+  closeDialog();
+  window.scrollTo({ top: 0 });
+  $("#main").scrollTop = 0;
 }
 
-/** Lit un fichier importé et route vers l'import JSON ou CSV. */
-function handleImportFile(file) {
+async function archiveOccasion(archived) {
+  const id = state.activeId;
+  await commit(draft => {
+    const current = localOccasion(draft, id);
+    if (!current) return false;
+    current.archived = archived;
+  });
+  closeDialog();
+  toast(archived ? "Occasion archivée." : "Occasion restaurée.");
+}
+
+function showAddPerson() {
+  const occasion = localOccasion();
+  showDialog("Ajouter un destinataire", `<form id="person-form" data-occasion="${html(occasion.id)}">
+    <label class="field">Prénom ou nom<input name="person" required maxlength="80" autofocus></label>
+    <p class="form-error" data-form-error role="alert"></p><div class="dialog-actions"><button type="submit" class="button button-primary">Ajouter</button></div>
+  </form>`);
+}
+
+async function savePerson(form) {
+  const person = text(new FormData(form).get("person"), 80);
+  if (!person) throw new Error("Indiquez un prénom ou un nom.");
+  if (!await commit(draft => {
+    const occasion = localOccasion(draft, form.dataset.occasion);
+    if (!occasion || occasion.archived) return false;
+    occasion.people = uniqueNames([...occasion.people, person]);
+  })) throw new Error("Cette occasion a changé.");
+  closeDialog();
+  preferences.selected = person;
+  render();
+  toast("Destinataire enregistré.");
+}
+
+function exportBackup() {
+  const blob = new Blob([JSON.stringify(backupData(state), null, 2)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `atelier-noel-${today()}.json`;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  closeDialog();
+  toast("Sauvegarde exportée.");
+}
+
+async function importFile(file) {
   if (!file) return;
-  const reader = new FileReader();
-  reader.onload = () => {
-    const text = String(reader.result || "");
-    const name = (file.name || "").toLowerCase();
-    const looksJson = name.endsWith(".json") || /^\s*[[{]/.test(text);
-    if (looksJson) {
-      importJsonData(text);
-    } else {
-      importGiftData(text);
-    }
-  };
-  reader.onerror = () => showMessage("Lecture du fichier impossible.");
-  reader.readAsText(file);
+  if (file.size > 5_000_000) throw new Error("Le fichier dépasse la limite de 5 Mo.");
+  const raw = await file.text();
+  let incoming;
+  try {
+    incoming = file.name.toLowerCase().endsWith(".json") || /^\s*[[{]/u.test(raw) ? JSON.parse(raw) : parseDelimited(raw);
+  } catch (error) {
+    throw new Error(error instanceof SyntaxError ? "Le fichier JSON est invalide." : error.message);
+  }
+  if (localOccasion().archived && incoming?.schemaVersion !== 3) throw new Error("Sélectionnez une occasion active pour importer ces cadeaux.");
+  const result = await commit(draft => mergeBackup(draft, incoming));
+  preferences.filters = { ...defaultFilters(), filter: "all" };
+  render();
+  toast(`${result.added} ${result.added === 1 ? "cadeau importé" : "cadeaux importés"}${result.count ? ` · ${result.count} occasion${result.count > 1 ? "s" : ""}` : ""}${result.skipped ? ` · ${result.skipped} ignoré${result.skipped > 1 ? "s" : ""}` : ""}.`);
 }
 
-/** Exporte une sauvegarde JSON complète (téléchargement local). */
-function exportData() {
-  const payload = {
-    app: "atelier-noel",
-    schemaVersion: SCHEMA_VERSION,
-    exportedAt: new Date().toISOString(),
-    gifts: state.gifts,
-    recipients: state.recipients,
-    locations: state.locations,
-  };
+async function addDemo() {
+  const id = state.activeId;
+  const year = new Date().getFullYear();
+  const timestamp = new Date().toISOString();
+  const demos = [
+    { giftName: "Écharpe en laine", recipient: "Pauline", location: "Maison 123", planned: 3990 },
+    { giftName: "Livre de cuisine", recipient: "Camille", location: "Librairie", planned: 2500 },
+    { giftName: "Bougie figuier", recipient: "Lucas", planned: 1800 },
+    { giftName: "Casque audio", recipient: "Lucas", planned: 8900, actual: 8500, purchaseStatus: "bought", deliveryStatus: "transit", eta: `${year}-12-08` },
+    { giftName: "Jeu de société", recipient: "Camille", planned: 3200, actual: 3200, purchaseStatus: "bought", deliveryStatus: "na" },
+    { giftName: "Thé de Noël", recipient: "Pauline", planned: 2400, actual: 2400, purchaseStatus: "bought", deliveryStatus: "na", wrapStatus: "wrapped" },
+    { giftName: "Week-end détente", recipient: "Parents", planned: 21000, actual: 21000, purchaseStatus: "bought", deliveryStatus: "delivered", wrapStatus: "wrapped" },
+    { giftName: "Album photo", recipient: "Parents", planned: 3500, actual: 3300, purchaseStatus: "bought", deliveryStatus: "na", wrapStatus: "wrapped" },
+  ].map(item => ({ ...item, id: uid(), createdAt: timestamp, updatedAt: timestamp }));
+  let demoBudget = false;
+  const added = await commit(draft => {
+    const occasion = localOccasion(draft, id);
+    if (!occasion || occasion.archived || occasion.gifts.length) return false;
+    mergeGifts(occasion, demos);
+    demoBudget = !occasion.budgets.some(budget => fold(budget.person) === "pauline");
+    if (demoBudget) occasion.budgets.push({ person: "Pauline", cents: 7500 });
+  });
+  if (!added) return;
+  toast("Exemples ajoutés.", { run: async () => {
+    const byId = new Set(demos.map(gift => gift.id));
+    await commit(draft => {
+      const current = localOccasion(draft, id);
+      if (!current || current.archived) return false;
+      current.gifts = current.gifts.filter(gift => !byId.has(gift.id) || gift.updatedAt !== gift.createdAt);
+      if (demoBudget) current.budgets = current.budgets.filter(entry => entry.person !== "Pauline" || entry.cents !== 7500);
+    });
+    toast("Exemples retirés.");
+  } });
+}
+
+function openShare() {
+  const occasion = localOccasion();
+  if (!occasion.gifts.length) return;
+  shareSelection = { occasion: occasion.id, ids: new Set(occasion.gifts.map(item => item.id)), prices: false, notes: false };
+  showDialog("Partager des cadeaux", `<div class="share-options">
+    <p class="muted">Choisissez ce que vos proches pourront voir.</p>
+    <div class="selection-heading"><strong>Cadeaux à inclure</strong><button type="button" class="button button-quiet" id="toggle-share-items" data-action="toggle-share-items">Tout désélectionner</button></div>
+    <fieldset class="share-picker" aria-label="Cadeaux à partager">${occasion.gifts.map(gift =>
+      `<label class="checkbox-field"><input type="checkbox" data-share-gift="${html(gift.id)}" aria-label="${html(`${gift.giftName} · ${gift.recipient}`)}" checked><span><strong>${html(gift.giftName)}</strong><small>${html(gift.recipient)}</small></span></label>`).join("")}</fieldset>
+    <div class="privacy-options">
+      <label class="checkbox-field"><input type="checkbox" id="share-prices">Inclure les prix</label>
+      <label class="checkbox-field"><input type="checkbox" id="share-notes">Inclure les notes</label>
+    </div>
+    <section class="share-preview" aria-labelledby="share-preview-title"><h3 id="share-preview-title">Aperçu du partage</h3><div id="share-preview-body"></div></section>
+    <div class="dialog-actions">
+      <button type="button" class="button button-primary" data-action="share-link">${icon("link")}Créer un lien</button>
+      <button type="button" class="button button-outline" data-action="share-text">Copier le résumé</button>
+      ${occasion.room ? '<button type="button" class="button button-outline" data-action="manage-room">Gérer les réservations</button>'
+        : '<button type="button" class="button button-outline" data-action="publish-room">Ouvrir les réservations</button>'}
+    </div>
+    <p class="muted share-explainer">Le lien de consultation contient la sélection du moment. Ouvrir les réservations envoie la sélection au serveur pour 30 jours.</p>
+    <p class="form-error" id="share-error" role="alert"></p>
+  </div>`);
+  renderSharePreview();
+}
+
+function currentSnapshot() {
+  if (!shareSelection) throw new Error("Rouvrez la fenêtre de partage.");
+  const occasion = localOccasion(state, shareSelection.occasion);
+  if (!occasion) throw new Error("Cette occasion n’existe plus.");
+  const result = makeSnapshot(occasion, shareSelection.ids, shareSelection);
+  if (!result.gifts.length) throw new Error("Sélectionnez au moins un cadeau.");
+  return result;
+}
+
+function renderSharePreview() {
+  const target = $("#share-preview-body");
+  if (!target || !shareSelection) return;
   try {
-    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = `cadeaux-${new Date().toISOString().slice(0, 10)}.json`;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-    showMessage("Sauvegarde exportée.");
-  } catch (e) {
-    console.error("Export impossible", e);
-    showMessage("Export impossible sur cet appareil.");
+    const snapshot = currentSnapshot();
+    target.textContent = snapshotText(snapshot, formatMoney);
+    $("#toggle-share-items").textContent = snapshot.gifts.length === localOccasion(state, shareSelection.occasion).gifts.length
+      ? "Tout désélectionner" : "Tout sélectionner";
+  } catch {
+    target.textContent = "Aucun cadeau sélectionné.";
+    $("#toggle-share-items").textContent = "Tout sélectionner";
+  }
+  for (const button of dialogContent.querySelectorAll('[data-action="share-link"], [data-action="share-text"], [data-action="publish-room"]')) {
+    button.disabled = shareSelection.ids.size === 0;
   }
 }
 
-/** Construit un résumé lisible de la liste pour le partage. */
-function buildShareSummary() {
-  const stats = computeStats(state.gifts);
-  const theme = ThemeManager.getCurrentTheme();
-  const lines = [];
-  lines.push(`${theme?.emoji || "🎁"} ${theme?.title || "Liste de cadeaux"}`);
-  lines.push(`${stats.totalCount} cadeau·x • ${stats.purchasePct}% achetés • ${formatCurrency(stats.totalSpent)} dépensés`);
-  lines.push("");
-
-  const byRecipient = {};
-  state.gifts.forEach((gift) => {
-    (byRecipient[gift.recipient] = byRecipient[gift.recipient] || []).push(gift);
-  });
-  Object.keys(byRecipient)
-    .sort((a, b) => a.localeCompare(b, "fr", { sensitivity: "base" }))
-    .forEach((recipient) => {
-      lines.push(`${recipient} :`);
-      byRecipient[recipient].forEach((gift) => {
-        const check = gift.purchaseStatus === "bought" ? "✅" : "⬜";
-        lines.push(`  ${check} ${gift.giftName}`);
-      });
-    });
-  return lines.join("\n");
+async function showShareResult(value, title, copyLabel) {
+  showDialog(title, `<label class="field">${copyLabel}<textarea id="share-result" rows="3" readonly autofocus>${html(value)}</textarea></label>
+    <div class="dialog-actions"><button type="button" class="button button-primary" data-action="copy-result">Copier</button>
+      ${typeof navigator.share === "function" ? '<button type="button" class="button button-outline" data-action="native-share">Envoyer</button>' : ""}
+      <button type="button" class="button button-quiet" data-action="share">Retour au partage</button></div>`);
+  $("#share-result").select();
 }
 
-/** Partage le résumé via l'API Web Share, sinon copie dans le presse-papier. */
-async function shareSummary() {
-  if (!state.gifts.length) {
-    showMessage("Aucun cadeau à partager.");
+async function copyText(value) {
+  try {
+    await navigator.clipboard.writeText(value);
+  } catch {
+    const field = $("#share-result") || $("#reservation-link");
+    if (field) {
+      field.focus();
+      field.select();
+    }
+    toast("Sélectionnez et copiez le texte.");
     return;
   }
-  const text = buildShareSummary();
-  try {
-    if (navigator.share) {
-      await navigator.share({ title: "Ma liste de cadeaux", text });
-      return;
-    }
-  } catch (e) {
-    if (e && e.name === "AbortError") return; // annulé par l'utilisateur
-  }
-  try {
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      await navigator.clipboard.writeText(text);
-      showMessage("Résumé copié dans le presse-papier.");
-      return;
-    }
-  } catch (e) {
-    /* fallback ci-dessous */
-  }
-  showMessage("Partage non disponible sur cet appareil.");
+  toast("Copié dans le presse-papiers.");
 }
 
-/**
- * Choisit le délimiteur d'un fichier d'après sa ligne d'en-tête : tabulation
- * (TSV), sinon le séparateur le plus fréquent entre « ; » (CSV français) et
- * « , ». Déterminé une fois pour tout le fichier afin qu'une valeur contenant
- * un séparateur ne décale pas les colonnes des autres lignes.
- */
-function detectDelimiter(headerRow) {
-  const header = headerRow || "";
-  if (header.includes("\t")) return "\t";
-  const semis = (header.match(/;/g) || []).length;
-  const commas = (header.match(/,/g) || []).length;
-  return semis >= commas && semis > 0 ? ";" : ",";
+async function createShareLink() {
+  const snapshot = currentSnapshot();
+  const encoded = await encodeSnapshot(snapshot);
+  if (dialog.open) await showShareResult(shareUrl("s", encoded), "Lien de consultation", "Lien à transmettre");
 }
 
-/**
- * Découpe une ligne CSV/TSV en conservant les cellules vides (une cellule
- * vide ne doit pas décaler les colonnes) et en gérant les champs entre
- * guillemets ("" = guillemet échappé). Le délimiteur est fourni par
- * detectDelimiter (constant sur tout le fichier).
- */
-function splitRow(row, delimiter = detectDelimiter(row)) {
-  if (delimiter === "\t") {
-    return row.split("\t").map((cell) => cell.trim());
+async function copyShareSummary() {
+  const value = snapshotText(currentSnapshot(), formatMoney);
+  await showShareResult(value, "Résumé des cadeaux", "Texte à transmettre");
+  await copyText(value);
+}
+
+async function publishRoom() {
+  const occasionId = shareSelection.occasion;
+  const snapshot = currentSnapshot();
+  if (snapshot.gifts.length > MAX_SHARED_GIFTS) throw new Error(`Sélectionnez au maximum ${MAX_SHARED_GIFTS} cadeaux pour les réservations.`);
+  const room = await reservationApi("reservations", { method: "POST", body: snapshot });
+  const saved = await commit(draft => {
+    const occasion = localOccasion(draft, occasionId);
+    if (!occasion || occasion.room) return false;
+    occasion.room = room;
+  });
+  if (!saved) {
+    await reservationApi(`reservations/${room.id}`, { method: "DELETE", token: room.owner });
+    throw new Error("Un lien existe déjà pour cette occasion.");
   }
-  const cells = [];
-  let current = "";
-  let inQuotes = false;
-  for (let i = 0; i < row.length; i++) {
-    const ch = row[i];
-    if (inQuotes) {
-      if (ch === '"') {
-        if (row[i + 1] === '"') {
-          current += '"';
-          i++;
-        } else {
-          inQuotes = false;
-        }
-      } else {
-        current += ch;
+  if (dialog.open) await showManageRoom(room);
+}
+
+async function showManageRoom(room = localOccasion().room) {
+  if (!room) return;
+  const link = shareUrl("r", `${room.id}.${room.guest}`);
+  const expires = formatDate(new Date(room.expires).toISOString().slice(0, 10));
+  showDialog("Réservations de cadeaux", `<p class="muted">Toute personne qui a ce lien peut réserver un cadeau jusqu’au ${expires}.</p>
+    <label class="field">Lien de réservation<input id="reservation-link" type="text" value="${html(link)}" readonly></label>
+    <div class="dialog-actions"><button type="button" class="button button-primary" data-action="copy-room">${icon("link")}Copier le lien</button>
+      <button type="button" class="button button-outline" data-action="manage-room">Actualiser</button>
+      <button type="button" class="button button-danger" data-action="confirm-close-room">Fermer le lien</button></div>
+    <div id="owner-reservations" class="owner-reservations" role="status">Chargement des réservations…</div>`);
+  const output = $("#owner-reservations");
+  try {
+    const current = await reservationApi(`reservations/${room.id}`, { token: room.owner });
+    if (!output.isConnected) return;
+    output.innerHTML = current.reservations.length ? `<h3>Réservations actives</h3><ul class="plain-list">${current.reservations.map(entry => {
+      const gift = current.gifts.find(item => item.id === entry.giftId);
+      return `<li><span><strong>${html(gift?.giftName)}</strong><small>${html(entry.name)}</small></span><button type="button" class="button button-quiet" data-action="owner-cancel" data-id="${html(entry.giftId)}">Libérer</button></li>`;
+    }).join("")}</ul>` : "<p>Aucune réservation pour le moment.</p>";
+  } catch (error) {
+    if (output.isConnected) output.textContent = error.message;
+  }
+}
+
+async function closeRoom() {
+  const occasion = localOccasion();
+  const room = occasion.room;
+  if (!room) return;
+  try {
+    await reservationApi(`reservations/${room.id}`, { method: "DELETE", token: room.owner });
+  } catch (error) {
+    if (error.status !== 404) throw error;
+  }
+  await commit(draft => {
+    const current = localOccasion(draft, occasion.id);
+    if (current?.room?.id !== room.id) return false;
+    current.room = null;
+  });
+  closeDialog();
+  toast("Lien de réservation fermé.");
+}
+
+function keyFor(roomId) {
+  if (guestKeys.has(roomId)) return guestKeys.get(roomId);
+  const storageKey = `atelier-noel-guest-${roomId}`;
+  const previous = readStorage(storageKey);
+  const key = /^[A-Za-z0-9_-]{43}$/u.test(previous ?? "") ? previous : randomGuestKey();
+  guestKeys.set(roomId, key);
+  writeStorage(storageKey, key);
+  return key;
+}
+
+async function refreshRoom({ quiet = false } = {}) {
+  const view = shared;
+  if (view?.kind !== "live" || !view.id || view.refreshing) return;
+  view.refreshing = true;
+  try {
+    const current = await reservationApi(`reservations/${view.id}`, { token: view.guest, guestKey: keyFor(view.id) });
+    if (shared !== view) return;
+    const changed = !view.gifts || view.error || JSON.stringify(view.reservations) !== JSON.stringify(current.reservations);
+    Object.assign(view, current, { loading: false, error: "" });
+    if (changed || !quiet) render();
+  } catch (error) {
+    if (shared !== view) return;
+    view.loading = false;
+    view.error = error.message;
+    if (error.status === 404) {
+      delete view.gifts;
+      clearInterval(pollTimer);
+    }
+    render();
+  } finally {
+    view.refreshing = false;
+  }
+}
+
+async function onHash() {
+  const generation = ++roomGeneration;
+  clearInterval(pollTimer);
+  const hash = window.location.hash;
+  if (hash.startsWith("#s=")) {
+    closeDialog();
+    shared = { kind: "snapshot", loading: true };
+    render();
+    try {
+      const current = await decodeSnapshot(hash.slice(3));
+      if (generation !== roomGeneration) return;
+      shared = { kind: "snapshot", ...current };
+    } catch (error) {
+      if (generation !== roomGeneration) return;
+      shared = { kind: "snapshot", error: error instanceof SyntaxError ? "Ce lien de partage est invalide." : error.message };
+    }
+  } else if (hash.startsWith("#r=")) {
+    closeDialog();
+    const room = parseRoomLink(hash.slice(3));
+    shared = room ? { kind: "live", ...room, loading: true, reservations: [] }
+      : { kind: "live", error: "Ce lien de réservation est invalide." };
+    if (room) {
+      render();
+      await refreshRoom();
+      if (generation !== roomGeneration) return;
+      if (shared.gifts || shared.error === "Connexion indisponible. Réessayez en ligne.") {
+        pollTimer = setInterval(() => {
+          if (!document.hidden && navigator.onLine) void refreshRoom({ quiet: true });
+        }, 12_000);
       }
-    } else if (ch === '"') {
-      inQuotes = true;
-    } else if (ch === delimiter) {
-      cells.push(current.trim());
-      current = "";
-    } else {
-      current += ch;
     }
+  } else {
+    shared = null;
   }
-  cells.push(current.trim());
-  return cells;
+  render();
 }
 
-/**
- * Interprète un prix saisi librement : "39,90", "1 234,56", "1,234.56",
- * "24.5 €"… Le dernier séparateur est traité comme décimal s'il est suivi
- * d'au plus deux chiffres, sinon comme séparateur de milliers.
- */
-function parsePrice(value) {
-  if (typeof value === "number") return Number.isFinite(value) && value >= 0 ? value : 0;
-  if (typeof value !== "string") return 0;
-  let s = value.replace(/[^\d,.\-]/g, "");
-  if (!s) return 0;
-  const lastSep = Math.max(s.lastIndexOf(","), s.lastIndexOf("."));
-  if (lastSep !== -1) {
-    const fracLen = s.length - lastSep - 1;
-    const intPart = s.slice(0, lastSep).replace(/[,.]/g, "");
-    if (fracLen > 0 && fracLen <= 2) {
-      s = `${intPart}.${s.slice(lastSep + 1)}`;
-    } else {
-      s = intPart + s.slice(lastSep + 1);
+function leaveShared() {
+  const url = new URL(location.href);
+  url.hash = "";
+  history.replaceState(null, "", url);
+  resetView();
+  void onHash();
+}
+
+async function importShared() {
+  const gifts = shared?.gifts;
+  if (!gifts) return;
+  if (localOccasion().archived) throw new Error("Ouvrez une occasion active dans votre carnet avant d’ajouter ces cadeaux.");
+  const result = await commit(draft => mergeGifts(localOccasion(draft), gifts));
+  leaveShared();
+  preferences.filters.filter = "all";
+  render();
+  toast(`${result.added} ${result.added === 1 ? "cadeau ajouté" : "cadeaux ajoutés"} au carnet${result.skipped ? ` · ${result.skipped} déjà présent${result.skipped > 1 ? "s" : ""}` : ""}.`);
+}
+
+function openReservation(gift) {
+  const name = readStorage("atelier-noel-guest-name");
+  showDialog("Réserver ce cadeau", `<form id="reserve-form" data-id="${html(gift.id)}">
+    <p class="detail-intro">${html(gift.giftName)} · ${html(gift.recipient)}</p>
+    <label class="field">Votre prénom<input name="name" required maxlength="60" autocomplete="given-name" value="${html(name)}" autofocus></label>
+    <p class="muted">Votre prénom sera visible par la personne qui a créé le lien.</p><p class="form-error" data-form-error role="alert"></p>
+    <div class="dialog-actions"><button type="submit" class="button button-primary">Réserver</button><button type="button" class="button button-quiet" data-action="close-dialog">Annuler</button></div>
+  </form>`);
+}
+
+async function guestReservation(giftId, name) {
+  const view = shared;
+  if (view?.kind !== "live" || !view.id) return;
+  const guestKey = keyFor(view.id);
+  try {
+    const result = await reservationApi(`reservations/${view.id}/gifts/${giftId}`, {
+      method: name ? "POST" : "DELETE", token: view.guest, guestKey,
+      ...(name ? { body: { name } } : {}),
+    });
+    if (shared !== view) return;
+    Object.assign(view, result, { error: "" });
+    if (name) writeStorage("atelier-noel-guest-name", name);
+    closeDialog();
+    render();
+    toast(name ? "Cadeau réservé." : "Réservation annulée.");
+  } catch (error) {
+    if (error.status === 409) void refreshRoom();
+    throw error;
+  }
+}
+
+async function runClick(button) {
+  const action = button.dataset.action;
+  const occasion = activeOccasion();
+  const id = button.dataset.id;
+  const person = button.dataset.person;
+  const gift = id && occasion.gifts.find(item => item.id === id);
+  const ownEditable = !shared && !occasion.archived;
+  switch (action) {
+    case "home": return shared ? leaveShared() : changeView("list");
+    case "menu": return showMenu();
+    case "occasions": return showOccasions();
+    case "edit-occasion": return openOccasionForm(true);
+    case "new-occasion": return openOccasionForm(false);
+    case "select-occasion": return selectOccasion(id);
+    case "archive-occasion":
+      return showDialog("Archiver cette occasion ?", `<p>Les cadeaux et leur budget resteront consultables dans les archives.</p><div class="dialog-actions">
+        <button type="button" class="button button-primary" data-action="confirm-archive">Archiver</button><button type="button" class="button button-quiet" data-action="edit-occasion">Annuler</button></div>`);
+    case "confirm-archive": return archiveOccasion(true);
+    case "restore-occasion": return archiveOccasion(false);
+    case "close-dialog": return closeDialog();
+    case "dismiss-toast": return hideToast();
+    case "add": return openGiftForm({ person });
+    case "open-gift": if (gift) showGift(gift); return;
+    case "edit-gift": if (gift && ownEditable) openGiftForm({ gift }); return;
+    case "duplicate-gift": if (gift && ownEditable) openGiftForm({ gift, duplicate: true }); return;
+    case "delete-gift": if (gift && ownEditable) confirmDelete(gift); return;
+    case "confirm-delete": if (gift && ownEditable) return deleteGift(gift); return;
+    case "advance": if (gift && ownEditable) return markGift(gift); return;
+    case "record-purchase": if (gift && ownEditable) return openPurchase(gift); return;
+    case "select-person":
+      preferences.selected = person;
+      render();
+      [...content.querySelectorAll('[data-action="select-person"]')].find(item => item.dataset.person === person)?.focus({ preventScroll: true });
+      return;
+    case "add-person": if (ownEditable) showAddPerson(); return;
+    case "edit-budget": return openBudget(person);
+    case "add-demo": return addDemo();
+    case "filters":
+      preferences.filters.more = !preferences.filters.more;
+      $("#advanced-filters").hidden = !preferences.filters.more;
+      button.setAttribute("aria-expanded", String(preferences.filters.more));
+      if (preferences.filters.more) $("#gift-search").focus();
+      return;
+    case "reset-filters":
+      preferences.filters = { ...defaultFilters(), filter: "all", more: preferences.filters.more };
+      render();
+      $('[data-list-filter="all"]', content)?.focus();
+      return;
+    case "export": return exportBackup();
+    case "import":
+      closeDialog();
+      $("#import-file").click();
+      return;
+    case "share": return openShare();
+    case "toggle-share-items": {
+      const all = localOccasion(state, shareSelection.occasion).gifts;
+      shareSelection.ids = shareSelection.ids.size === all.length ? new Set() : new Set(all.map(item => item.id));
+      for (const input of dialogContent.querySelectorAll("[data-share-gift]")) input.checked = shareSelection.ids.has(input.dataset.shareGift);
+      return renderSharePreview();
     }
+    case "share-link": return createShareLink();
+    case "share-text": return copyShareSummary();
+    case "copy-result": return copyText($("#share-result").value);
+    case "native-share":
+      try {
+        await navigator.share({ title: "Atelier Noël", text: $("#share-result").value });
+      } catch (error) {
+        if (error.name !== "AbortError") throw error;
+      }
+      return;
+    case "publish-room": return publishRoom();
+    case "manage-room": return showManageRoom();
+    case "copy-room": return copyText($("#reservation-link").value);
+    case "confirm-close-room":
+      return showDialog("Fermer le lien de réservation ?", '<p>Le lien et ses réservations seront supprimés du serveur.</p><div class="dialog-actions"><button type="button" class="button button-primary danger" data-action="close-room">Fermer le lien</button><button type="button" class="button button-quiet" data-action="manage-room">Annuler</button></div>');
+    case "close-room": return closeRoom();
+    case "owner-cancel": {
+      const room = localOccasion().room;
+      await reservationApi(`reservations/${room.id}/gifts/${id}`, { method: "DELETE", token: room.owner });
+      toast("Cadeau libéré.");
+      return showManageRoom(room);
+    }
+    case "reserve": if (gift) openReservation(gift); return;
+    case "cancel-reservation": return guestReservation(id, "");
+    case "refresh-room": return refreshRoom();
+    case "leave-shared": return leaveShared();
+    case "import-shared": return importShared();
+    default: return;
   }
-  const num = parseFloat(s);
-  return Number.isFinite(num) && num >= 0 ? num : 0;
 }
 
-function normalizePurchase(value) {
-  const v = (value || "").toLowerCase();
-  if (v.includes("pas achet")) return "to_buy";
-  if (v.includes("achet")) return "bought";
-  return "to_buy";
-}
+document.addEventListener("click", async event => {
+  const button = event.target.closest("button");
+  if (!button || button.disabled) return;
+  if (button.dataset.viewTarget) {
+    changeView(button.dataset.viewTarget);
+    return;
+  }
+  if (button.dataset.listFilter) {
+    preferences.filters.filter = button.dataset.listFilter;
+    for (const filter of content.querySelectorAll("[data-list-filter]")) filter.setAttribute("aria-pressed", String(filter === button));
+    renderSearchResults();
+    return;
+  }
+  if (button.id === "toast-action") {
+    const action = toastAction;
+    hideToast();
+    try { await action?.run(); } catch (error) { toast(error.message); }
+    return;
+  }
+  if (!button.dataset.action) return;
+  const pending = ["publish-room", "share-link", "owner-cancel", "close-room", "cancel-reservation"].includes(button.dataset.action);
+  if (pending) button.disabled = true;
+  try {
+    await runClick(button);
+  } catch (error) {
+    const output = $("#share-error") ?? $("#dialog-error");
+    if (output && dialog.open) {
+      output.hidden = false;
+      output.textContent = error.message;
+    } else toast(error.message);
+  } finally {
+    if (pending && button.isConnected) button.disabled = false;
+  }
+});
 
-function normalizeDelivery(value) {
-  const v = (value || "").toLowerCase();
-  if (v.includes("pas de livraison") || v.includes("aucun besoin")) return "na";
-  if (v.includes("pas command")) return "none";
-  if (v.includes("transit")) return "transit";
-  if (v.includes("arriv") || v.includes("livr")) return "delivered";
-  return "none";
-}
+document.addEventListener("input", event => {
+  const input = event.target;
+  if (input.id === "gift-search") {
+    preferences.filters.query = input.value;
+    renderSearchResults();
+  }
+  if (input.closest("#gift-form") && ["giftName", "recipient"].includes(input.name)) {
+    const form = input.form;
+    delete form.dataset.confirm;
+    renderHistoryHint(form, form.dataset.occasion);
+  }
+});
 
-function normalizeWrap(value) {
-  const v = (value || "").toLowerCase();
-  if (v.includes("emball") && !v.includes("pas")) return "wrapped";
-  return "not_wrapped";
-}
+document.addEventListener("change", event => {
+  const input = event.target;
+  const filterKey = { "filter-person": "person", "filter-location": "location", "filter-sort": "sort" }[input.id];
+  if (filterKey) {
+    preferences.filters[filterKey] = input.value;
+    renderSearchResults();
+  }
+  if (input.id === "import-file") {
+    void importFile(input.files[0]).catch(error => toast(error.message));
+    input.value = "";
+  }
+  if (!shareSelection) return;
+  if (input.dataset.shareGift) {
+    if (input.checked) shareSelection.ids.add(input.dataset.shareGift);
+    else shareSelection.ids.delete(input.dataset.shareGift);
+  } else if (input.id === "share-prices") {
+    shareSelection.prices = input.checked;
+  } else if (input.id === "share-notes") {
+    shareSelection.notes = input.checked;
+  } else return;
+  renderSharePreview();
+});
 
-window.importGiftData = importGiftData;
-window.importJsonData = importJsonData;
-window.exportData = exportData;
+const forms = {
+  "gift-form": saveGift,
+  "budget-form": saveBudget,
+  "occasion-form": saveOccasion,
+  "person-form": savePerson,
+  "purchase-form": async form => {
+    const gift = localOccasion().gifts.find(item => item.id === form.dataset.id);
+    if (!gift || gift.updatedAt !== form.dataset.updated || stageOf(gift)[0] !== "buy") throw new Error("Ce cadeau a changé.");
+    const fields = new FormData(form);
+    const actual = moneyFromForm(fields, "actual", "Le prix payé");
+    await changeGift(gift, value => ({ ...advanceGift(value, fields.get("method")), actual }), "Cadeau marqué comme acheté.");
+  },
+  "reserve-form": async form => {
+    const name = text(new FormData(form).get("name"), 60);
+    if (!name) throw new Error("Indiquez votre prénom.");
+    await guestReservation(form.dataset.id, name);
+  },
+};
+
+document.addEventListener("submit", async event => {
+  const form = event.target;
+  const handler = forms[form.id];
+  if (!handler) return;
+  event.preventDefault();
+  const submit = event.submitter ?? $('button[type="submit"]', form);
+  if (!submit || submit.disabled) return;
+  submit.disabled = true;
+  formError(form, "");
+  try {
+    await handler(form);
+  } catch (error) {
+    if (error.confirm) form.dataset.confirm = error.confirm;
+    formError(form, error);
+  } finally {
+    submit.disabled = false;
+  }
+});
+
+window.addEventListener("hashchange", () => void onHash());
+window.addEventListener("online", () => void refreshRoom());
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) void refreshRoom({ quiet: true });
+});
+window.addEventListener("storage", event => {
+  if (event.key !== STORAGE_KEY || storageDirty) return;
+  const fresh = normalizeState(fromJson(event.newValue));
+  if (!fresh) return;
+  if (state.activeId !== fresh.activeId) resetView();
+  state = fresh;
+  if (!shared) render();
+});
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.register("./service-worker.js").catch(error => console.error("Installation du mode hors ligne impossible.", error.message));
+}
+void onHash();

@@ -1,90 +1,39 @@
-const CACHE_NAME = "xmas-gifts-cache-v6";
-const APP_ASSETS = [
-  "./",
-  "./index.html",
-  "./style.css",
-  "./app.js",
-  "./charts.js",
-  "./manifest.json",
-  "./vendor/chart.umd.min.js",
-  "./vendor/space-grotesk-latin.woff2",
-  "./vendor/space-grotesk-latin-ext.woff2"
-];
+const CACHE = "atelier-noel-v3-shell-2";
+const ASSETS = [
+  "./index.html", "./style.css", "./app.js", "./model.js", "./views.js", "./sharing.js", "./manifest.json",
+  "./vendor/brand.webp", "./vendor/icon-192.png", "./vendor/icon-512.png",
+  "./vendor/instrument-serif.woff2", "./vendor/instrument-serif-latin-ext.woff2", "./vendor/space-grotesk-latin.woff2", "./vendor/space-grotesk-latin-ext.woff2",
+  ...["archive", "calendar", "chart-bar", "check", "chevron-down", "columns-3", "dots", "external-link",
+    "filter", "gift", "link", "pencil", "plus", "search", "settings", "share", "truck", "users", "x"]
+    .map(name => `./vendor/icons/${name}.svg`),
+].map(path => new URL(path, self.registration.scope).href);
 
-self.addEventListener("install", (event) => {
-  event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(APP_ASSETS)).then(() => self.skipWaiting())
-  );
+self.addEventListener("install", event => {
+  event.waitUntil(caches.open(CACHE).then(cache => cache.addAll(ASSETS)).then(() => self.skipWaiting()));
 });
 
-self.addEventListener("activate", (event) => {
-  event.waitUntil(
-    caches.keys().then((keys) =>
-      Promise.all(
-        keys.map((key) => {
-          if (key !== CACHE_NAME) {
-            return caches.delete(key);
-          }
-          return null;
-        })
-      )
-    ).then(() => self.clients.claim())
-  );
+self.addEventListener("activate", event => {
+  event.waitUntil((async () => {
+    for (const key of await caches.keys()) {
+      if (key !== CACHE && (key.startsWith("atelier-noel-") || key.startsWith("xmas-gifts-cache-"))) {
+        await caches.delete(key);
+      }
+    }
+    await self.clients.claim();
+  })());
 });
 
-self.addEventListener("fetch", (event) => {
-  if (event.request.method !== "GET") return;
-  const url = new URL(event.request.url);
-
-  if (url.origin === self.location.origin) {
-    event.respondWith(cacheFirst(event.request));
-  } else {
-    event.respondWith(networkWithCache(event.request));
+self.addEventListener("fetch", event => {
+  const request = event.request;
+  if (request.method !== "GET") return;
+  const url = new URL(request.url);
+  if (!url.href.startsWith(self.registration.scope)) return;
+  const path = url.href.slice(self.registration.scope.length);
+  if (path.startsWith("api/")) return;
+  const shell = new URL("./index.html", self.registration.scope).href;
+  if (request.mode === "navigate" && ["", "index.html"].includes(path.split(/[?#]/u, 1)[0])) {
+    event.respondWith(caches.open(CACHE).then(async cache => await cache.match(shell) ?? fetch(request)));
+  } else if (ASSETS.includes(url.href)) {
+    event.respondWith(caches.open(CACHE).then(async cache => await cache.match(request) ?? fetch(request)));
   }
 });
-
-/**
- * Cache-first pour les assets de l'app (rapide, zéro réseau hors-ligne). Les
- * mises à jour arrivent via le changement de CACHE_NAME : le nouveau service
- * worker pré-cache tous les assets à l'installation puis prend le contrôle
- * (skipWaiting + clients.claim), servant la version à jour au chargement
- * suivant — sans re-télécharger la coquille à chaque ouverture ni risquer de
- * mélanger d'anciens et de nouveaux fichiers.
- */
-async function cacheFirst(request) {
-  const cache = await caches.open(CACHE_NAME);
-  const cached = await cache.match(request);
-  if (cached) return cached;
-
-  try {
-    const response = await fetch(request);
-    if (response && response.ok) {
-      cache.put(request, response.clone());
-    }
-    return response;
-  } catch (err) {
-    // Navigation hors-ligne vers une URL non précachée (ex: lien de partage
-    // #s=…) : on sert la coquille de l'app.
-    if (request.mode === "navigate") {
-      const fallback = await cache.match("./index.html");
-      if (fallback) return fallback;
-    }
-    throw err;
-  }
-}
-
-async function networkWithCache(request) {
-  try {
-    const response = await fetch(request);
-    const cache = await caches.open(CACHE_NAME);
-    if (response && response.ok) {
-      cache.put(request, response.clone());
-    }
-    return response;
-  } catch (err) {
-    const cache = await caches.open(CACHE_NAME);
-    const cached = await cache.match(request);
-    if (cached) return cached;
-    throw err;
-  }
-}

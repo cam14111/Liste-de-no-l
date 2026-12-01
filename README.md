@@ -1,85 +1,61 @@
-# 🎄 Atelier Noël — Suivi des cadeaux
+# Atelier Noël
 
-Application web (PWA) pour organiser les achats de cadeaux : suivi des achats,
-livraisons, emballages et budget. **100 % local, sans compte ni serveur** : vos
-données restent dans le navigateur (`localStorage`).
+Atelier Noël est un carnet de cadeaux pour retrouver ses idées, suivre les achats et préparer une occasion. Il fonctionne sur téléphone et ordinateur et s’installe depuis un navigateur compatible.
 
-## ✨ Fonctionnalités
+## Utilisation
 
-- **Liste de cadeaux** avec statuts cliquables (achat / livraison / emballage) et
-  barre d'avancement par cadeau et globale.
-- **Recherche** instantanée (cadeau, nom, lieu, notes) + filtres et tri.
-- **Formulaire** d'ajout / modification, avec listes maîtres de noms et lieux.
-- **Tableau de bord** : budget prévu / dépensé, pourcentages, et graphiques
-  (Chart.js) coûts par personne et cadeaux par lieu.
-- **6 thèmes** (Noël, Saint-Valentin, Anniversaire, etc.) avec fonds animés.
-- **Sauvegarde & partage** :
-  - 🔗 **Partager par lien** : vos proches ouvrent la liste en lecture seule
-    dans leur navigateur (les données voyagent compressées dans le lien,
-    jamais sur un serveur) et peuvent la fusionner dans leur propre
-    application — pratique pour se coordonner et éviter les cadeaux en double.
-  - 📤 **Partager un résumé** lisible (via le partage natif du téléphone ou le
-    presse-papier).
-  - 💾 **Exporter** une sauvegarde JSON complète.
-  - 📥 **Importer** une sauvegarde JSON ou un fichier CSV/TSV (fusion sans
-    doublon, aucune donnée écrasée ; champs entre guillemets et prix français
-    « 39,90 » acceptés).
-- **Anti-doublon** : alerte si un cadeau identique existe déjà pour la même
-  personne ; bouton « Dupliquer » pour réutiliser un cadeau comme modèle.
-- **Annulation de suppression** (bouton « Annuler » après un retrait).
-- **Hors-ligne & 100 % autonome** : installable en PWA, aucune ressource
-  externe (Chart.js et la police sont embarqués), fonctionne sans connexion
-  après la première visite et se met à jour automatiquement au chargement
-  suivant.
-- **Multi-onglets** : les modifications faites dans un onglet apparaissent
-  dans les autres (pas d'écrasement croisé).
-- **Responsive & accessible** : optimisée mobile (filtres repliables) et
-  ordinateur, navigation clavier, focus piégé dans les fenêtres, respect de
-  « animations réduites ».
+- **Liste** pour noter une idée dès que le cadeau et son destinataire sont connus. Les raccourcis permettent de retrouver les cadeaux à acheter ou à emballer. Ouvrez la recherche et les filtres pour afficher les idées, les livraisons, les cadeaux prêts ou trier la liste.
+- **Par personne** pour consulter les cadeaux d’un proche et définir un plafond individuel. **Budget** affiche le prix prévu, le montant réellement payé et une estimation du total final. Les achats dont le prix payé manque restent signalés.
+- **Préparatifs** pour passer de l’achat à la réception puis à l’emballage. « Marquer acheté » avance le cadeau immédiatement. Ouvrez la fiche et choisissez « Enregistrer un achat » pour saisir le prix payé ou choisir le mode de livraison. Les transitions et la suppression proposent une annulation.
+- **Occasions** dans les options du carnet pour nommer ou archiver une liste, choisir son thème et reprendre ses destinataires lors de la création d’une nouvelle occasion. Les cadeaux des archives restent consultables.
+- **Partage** pour choisir les cadeaux visibles, prévisualiser le contenu, puis copier un résumé ou un lien en lecture seule. Les prix et les notes sont masqués par défaut. Les liens de consultation transportent la sélection dans le fragment de l’URL. Les modifications ultérieures du carnet nécessitent un nouveau lien de consultation.
 
-## 🚀 Lancer en local
+## Lancer l’application
 
-Aucune installation ni build. Servez le dossier avec n'importe quel serveur
-statique (le service worker nécessite `http`/`https`) :
+Utilisez [Node.js 24 LTS](https://nodejs.org/) pour démarrer le serveur.
 
-```bash
-python3 -m http.server 8000
-# puis ouvrir http://localhost:8000
+```sh
+npm start
 ```
 
-## 💾 Sauvegarde & restauration des données
+Ouvrez [http://127.0.0.1:3000/](http://127.0.0.1:3000/). L’application utilise les modules Node.js et SQLite intégrés. Aucun paquet npm n’est nécessaire.
 
-Les données vivent uniquement dans le navigateur. Pour ne rien perdre :
+Le carnet, le partage par instantané et les sauvegardes peuvent également être servis par un hébergement statique tel que GitHub Pages. Cette commande lance un essai local du mode statique.
 
-1. **Sauvegarder** : bouton 💾 → un fichier `cadeaux-AAAA-MM-JJ.json` est
-   téléchargé. Conservez-le (cloud, email…).
-2. **Restaurer / changer d'appareil** : bouton 📥 → sélectionnez le fichier JSON.
-   L'import **fusionne** sans créer de doublon (clé : nom + lieu + cadeau).
+```sh
+python3 -m http.server 4173
+```
 
-En cas de données corrompues, l'application crée automatiquement une copie de
-secours dans `localStorage` (`xmas-gifts-v1-corrupted-…` ou `-backup-…`) au lieu
-de les effacer.
+L’installation PWA et le mode hors ligne requièrent HTTPS ou localhost. Une première visite en ligne prépare le cache.
 
-## 🔐 Confidentialité
+## Réservations en direct
 
-Aucune donnée n'est envoyée à un serveur et aucune ressource externe n'est
-chargée (Chart.js et la police Space Grotesk sont servis localement depuis
-`vendor/`). Le partage par lien encode les données dans le fragment d'URL
-(`#s=…`), qui n'est jamais transmis au serveur web. Les liens de produits sont
-assainis (seuls `http`/`https` sont autorisés).
+Le serveur Node.js permet à plusieurs proches de réserver les cadeaux d’une sélection depuis leurs appareils. Le lien peut être utilisé par toute personne qui le reçoit. Les invités voient les cadeaux déjà réservés. La personne qui a créé le lien voit également les prénoms saisis et peut libérer une réservation ou fermer le lien.
 
-## 🗂️ Structure
+Le serveur conserve la sélection publiée et les réservations pendant **30 jours**. Le carnet personnel et son historique restent dans le navigateur. Les statuts de réservation évoluent en direct, tandis que le contenu publié correspond au moment de la création du lien. L’organisateur peut fermer le lien et en créer un nouveau après avoir changé la sélection.
 
-| Fichier | Rôle |
-| --- | --- |
-| `index.html` | Structure de l'interface |
-| `style.css` | Thèmes et mise en page |
-| `app.js` | Logique, stockage, import/export, accessibilité |
-| `charts.js` | Graphiques du tableau de bord |
-| `service-worker.js` | Cache hors-ligne (PWA, stale-while-revalidate) |
-| `manifest.json` | Métadonnées PWA |
-| `vendor/` | Dépendances embarquées : Chart.js 4.5.1, police Space Grotesk |
+Pour le mettre en service, utilisez un hôte Node.js avec un nom HTTPS et un volume persistant. Le serveur accepte les variables suivantes.
 
-## 🎨 Ajouter un thème
+| Variable | Valeur par défaut | Rôle |
+| --- | --- | --- |
+| `HOST` | `127.0.0.1` | Adresse d’écoute. Utilisez `0.0.0.0` si votre plateforme le demande. |
+| `PORT` | `3000` | Port HTTP interne. |
+| `ATELIER_DATA_DIR` | `.atelier-data` | Répertoire de la base SQLite. Montez ici le volume persistant. |
 
-Voir `BRIEFING.md` (section « Ajouter un nouveau thème »).
+Placez le serveur derrière un proxy HTTPS ou utilisez la terminaison TLS de votre hébergeur. Démarrez une instance par base. Préservez l’origine web actuelle si vous migrez une installation existante et souhaitez garder l’accès direct à son stockage local.
+
+## Sauvegarde et migration
+
+L’application migre automatiquement les cadeaux de la v2 sur la même origine. Elle accepte également les sauvegardes JSON des anciennes versions et les fichiers CSV/TSV. Une sauvegarde de la v3 contient les occasions, les archives, les cadeaux, les destinataires, les lieux et les budgets. Les liens de réservation en cours se gèrent sur l’appareil qui les a créés.
+
+Pour changer d’appareil ou d’adresse web, exportez une sauvegarde dans les options du carnet, puis importez-la depuis la nouvelle installation. L’import fusionne les cadeaux et conserve les entrées déjà présentes.
+
+Les fichiers CSV/TSV acceptent une ligne d’en-tête et les colonnes `destinataire, lieu, cadeau, prix, achat, livraison, emballage`. Le point-virgule, la virgule, la tabulation, les guillemets et les montants français sont pris en charge.
+
+## Vérification
+
+```sh
+npm test
+```
+
+Les tests couvrent la migration, les sauvegardes, les étapes, les liens privés et les réservations simultanées. Les polices Instrument Serif et Space Grotesk ainsi que les icônes Tabler sont incluses et accompagnées de leurs licences dans `vendor/`.
